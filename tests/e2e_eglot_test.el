@@ -56,7 +56,7 @@ p2 = pathlib.Path(%S); p2.write_text('#!' + sys.executable + '\\n' + t.MOCK_RUST
                              (list python "-m" "rassumfrassum"
                                    "--log-level" "warn"
                                    preset))))
-                (eglot-sync-connect 10)
+                (eglot-sync-connect t)
                 (eglot-autoshutdown t)
                 (buf nil))
             (unwind-protect

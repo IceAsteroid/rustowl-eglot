@@ -135,6 +135,17 @@ class RustOwlLogic(LspLogic):
             experimental['rustowl'] = True
         return (res, is_error)
 
+    def get_aggregation_timeout_ms(self, method: str | None) -> int:
+        """Allow enough time on `initialize' for RustOwl's `cargo metadata'.
+
+        Older rassumfrassum releases (e.g. 0.3.5) default to 3000ms for all
+        requests including `initialize', which can time out while RustOwl runs
+        `cargo metadata' on a cold workspace.
+        """
+        if method == 'initialize':
+            return getattr(self.opts, 'initialize_timeout_ms', 20000)
+        return super().get_aggregation_timeout_ms(method)
+
     def _pushdiags_complete(self, state: LspDocument) -> bool:
         """Exclude RustOwl from push-diagnostic aggregation completion.
 
