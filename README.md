@@ -4,10 +4,19 @@ Emacs **Eglot** integration for [RustOwl](https://github.com/cordx56/rustowl) �
 
 ## Features
 
-- **Native Eglot client**: Emacs 29.1+, zero external Elisp dependencies, supporting RustOwl v0.4+ and v0.3.x.
-- **Bundled `rassumfrassum` preset** ([`rassumfrassum/rustowl.py`](rassumfrassum/rustowl.py)): multiplexes `rust-analyzer` and `rustowl` behind Eglot's single LSP connection and routes `rustowl/*` requests exclusively to `rustowl`.
-- **Theme-aware overlays & hover info**: buffer-local underline faces (light/dark defaults), `help-echo` tooltips, optional ElDoc support, and mode-line status.
-- **Clean lifecycle**: buffer-local idle timers, stale-response protection, and analyze-on-save after Eglot flushes edits.
+- **Built for Eglot** (Emacs 29.1+, using built-in `eglot` and `jsonrpc` with zero external Elisp dependencies).
+- **Bundled `rassumfrassum` preset** ([`rassumfrassum/rustowl.py`](rassumfrassum/rustowl.py)) to run `rust-analyzer` and `rustowl` together behind Eglot's single LSP connection:
+  - Routes `rustowl/*` requests (`rustowl/cursor`, `rustowl/analyze`) exclusively to `rustowl` without hitting `rust-analyzer`.
+  - Preserves empty `{}` params for `rustowl/analyze` (required by `tower-lsp-server` in RustOwl).
+  - Excludes `rustowl` from non-streaming diagnostic aggregation so `rust-analyzer` diagnostics are never delayed on Emacs 29/30.
+  - Advertises `capabilities.experimental.rustowl = true` and `serverInfo.name = "rust-analyzer+rustowl"`.
+- **Full RustOwl v0.4+ and v0.3.x compatibility**:
+  - Visualizes all RustOwl v0.4+ lifetime, borrow, move, call, and error highlights (see [Faces](#faces)), with automatic fallback for RustOwl v0.3.x.
+  - Gracefully handles RustOwl v0.3.x servers (which analyze on `didSave` and do not implement `rustowl/analyze`) and plain `rust-analyzer` sessions without error spam.
+- **Buffer-local timers, overlays, and stale-response protection**:
+  - Customizable faces with light and dark theme defaults, plus an optional mode-line analysis status indicator.
+  - Attaches RustOwl hover descriptions as overlay `help-echo` tooltips (and optional ElDoc integration).
+  - Runs `rustowl/analyze` on `after-save-hook` *after* Eglot flushes `didChange`/`didSave`.
 
 ## Prerequisites
 
@@ -111,16 +120,18 @@ Open a Rust file in a Cargo workspace and start Eglot (`M-x eglot` or `eglot-ens
 
 ### Faces
 
-All decoration categories have customizable faces under `M-x customize-group RET rustowl-eglot`:
+Each underline style corresponds to a RustOwl ownership/lifetime category and can be customized under `M-x customize-group RET rustowl-eglot`:
 
-- `rustowl-eglot-lifetime-face` (`definitely_live` / legacy `lifetime`) — green solid underline
-- `rustowl-eglot-maybe-initialized-face` (`maybe_initialized`) — green wavy underline
-- `rustowl-eglot-imm-borrow-face` (`imm_borrow`) — blue solid underline
-- `rustowl-eglot-mut-borrow-face` (`mut_borrow`) — magenta solid underline
-- `rustowl-eglot-move-face` (`move`) — yellow solid underline
-- `rustowl-eglot-call-face` (`call`) — inherits `rustowl-eglot-move-face`
-- `rustowl-eglot-outlive-face` (`outlive`) — red wavy underline
-- `rustowl-eglot-shared-mut-face` (`shared_mut`) — inherits `rustowl-eglot-outlive-face`
+| Meaning | Default style | Face |
+| --- | --- | --- |
+| Live variable | Green solid underline | `rustowl-eglot-lifetime-face` |
+| Conditionally initialized | Green wavy underline | `rustowl-eglot-maybe-initialized-face` |
+| Immutable borrow | Blue solid underline | `rustowl-eglot-imm-borrow-face` |
+| Mutable borrow | Magenta solid underline | `rustowl-eglot-mut-borrow-face` |
+| Ownership move | Yellow solid underline | `rustowl-eglot-move-face` |
+| Function call | Inherits move face | `rustowl-eglot-call-face` |
+| Lifetime error | Red wavy underline | `rustowl-eglot-outlive-face` |
+| Borrow conflict | Inherits outlive face | `rustowl-eglot-shared-mut-face` |
 
 ## Advanced Configuration
 
