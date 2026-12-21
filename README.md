@@ -150,6 +150,8 @@ make test-python RASS_DIR=/path/to/rassumfrassum
 make test-e2e RASS_DIR=/path/to/rassumfrassum
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for coding guidelines and AI-assisted contribution disclosure conventions.
+
 ## License
 
 MPL-2.0
