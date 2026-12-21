@@ -231,6 +231,22 @@
        (lambda (doc &rest _props) (setq reported doc)))
       (should (equal reported "variable `x' definitely lives here")))))
 
+(ert-deftest rustowl-eglot-test-overlay-priority ()
+  "Verify RustOwl overlays outrank narrower default-priority overlays."
+  (with-temp-buffer
+    (insert "let x = String::new();\nlet r = &x;\n")
+    (let ((eglot-ov (make-overlay 5 6))
+          (owl-ov (rustowl-eglot--make-overlay
+                   1 22 'rustowl-eglot-lifetime-face "x lives")))
+      (overlay-put eglot-ov 'face 'eglot-highlight-symbol-face)
+      (should (eql (overlay-get owl-ov 'priority) 1))
+      (should (eq (car (overlays-at 5 t)) owl-ov)))
+    (rustowl-eglot-clear-overlays)
+    (let* ((rustowl-eglot-overlay-priority nil)
+           (owl-ov (rustowl-eglot--make-overlay
+                    1 22 'rustowl-eglot-lifetime-face)))
+      (should (null (overlay-get owl-ov 'priority))))))
+
 (ert-deftest rustowl-eglot-test-rass-command-and-setup ()
   "Verify `rustowl-eglot-rass-command' and idempotent `rustowl-eglot-setup'."
   (let ((rustowl-eglot-rass-program "rass")

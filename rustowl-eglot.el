@@ -83,6 +83,13 @@ that do not inject the custom capability."
   :type 'boolean
   :group 'rustowl-eglot)
 
+(defcustom rustowl-eglot-overlay-priority 1
+  "Priority for RustOwl overlays, or nil to leave unset.
+A positive integer ensures RustOwl's colored underlines take precedence
+over default-priority overlays such as Eglot's symbol highlights."
+  :type '(choice (const :tag "Default (none)" nil) integer)
+  :group 'rustowl-eglot)
+
 (defcustom rustowl-eglot-rust-modes '(rust-mode rust-ts-mode rustic-mode)
   "List of Rust major modes supported by `rustowl-eglot'."
   :type '(repeat symbol)
@@ -296,6 +303,8 @@ the overlay."
     (overlay-put ov 'category 'rustowl-eglot)
     (overlay-put ov 'rustowl-eglot t)
     (overlay-put ov 'face face)
+    (when rustowl-eglot-overlay-priority
+      (overlay-put ov 'priority rustowl-eglot-overlay-priority))
     (when (and (stringp hover-text) (not (string-empty-p hover-text)))
       (overlay-put ov 'help-echo hover-text)
       (overlay-put ov 'rustowl-eglot-hover-text hover-text))
