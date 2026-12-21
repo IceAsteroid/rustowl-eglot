@@ -1,22 +1,13 @@
 # rustowl-eglot
 
-Emacs **Eglot** integration for [RustOwl](https://github.com/cordx56/rustowl) — visualize Rust variable lifetimes, ownership moves, and borrows directly in Emacs alongside `rust-analyzer` via [rassumfrassum](https://github.com/joaotavora/rassumfrassum).
+Emacs **Eglot** integration for [RustOwl](https://github.com/cordx56/rustowl) — visualize Rust variable lifetimes, ownership moves, and borrows alongside `rust-analyzer` via [rassumfrassum](https://github.com/joaotavora/rassumfrassum).
 
 ## Features
 
-- **Native Eglot + `jsonrpc` client** (Emacs 29.1+, zero external Elisp dependencies).
-- **Bundled `rassumfrassum` preset** ([`rassumfrassum/rustowl.py`](rassumfrassum/rustowl.py)) running `rust-analyzer` and `rustowl` together:
-  - Routes `rustowl/*` requests (`rustowl/cursor`, `rustowl/analyze`) exclusively to `rustowl` without hitting `rust-analyzer`.
-  - Preserves empty `{}` params for `rustowl/analyze` (required by `tower-lsp-server`).
-  - Excludes `rustowl` from non-streaming diagnostic aggregation so `rust-analyzer` diagnostics are never delayed on Emacs 29/30.
-  - Advertises `capabilities.experimental.rustowl = true` and `serverInfo.name = "rust-analyzer+rustowl"`.
-- **Full RustOwl v0.4+ and v0.3.x compatibility**:
-  - Supports `definitely_live`, `maybe_initialized`, `imm_borrow`, `mut_borrow`, `move`, `call`, `outlive`, and `shared_mut`, with automatic fallback to `lifetime` for RustOwl v0.3.x.
-  - Gracefully handles RustOwl v0.3.x servers (which analyze on `didSave` and return `-32601` for `rustowl/analyze`) and plain `rust-analyzer` sessions without error spam.
-- **Buffer-local timers, overlays, and stale-response protection**:
-  - Customizable `defface`s with light and dark theme defaults.
-  - Attaches RustOwl's `hover_text` as overlay `help-echo` (and optional ElDoc integration).
-  - Runs `rustowl/analyze` on `after-save-hook` *after* Eglot flushes `didChange`/`didSave`.
+- **Native Eglot client**: Emacs 29.1+, zero external Elisp dependencies, supporting RustOwl v0.4+ and v0.3.x.
+- **Bundled `rassumfrassum` preset** ([`rassumfrassum/rustowl.py`](rassumfrassum/rustowl.py)): multiplexes `rust-analyzer` and `rustowl` behind Eglot's single LSP connection and routes `rustowl/*` requests exclusively to `rustowl`.
+- **Theme-aware overlays & hover info**: buffer-local underline faces (light/dark defaults), `help-echo` tooltips, optional ElDoc support, and mode-line status.
+- **Clean lifecycle**: buffer-local idle timers, stale-response protection, and analyze-on-save after Eglot flushes edits.
 
 ## Prerequisites
 
@@ -64,7 +55,7 @@ Then add it to your Emacs configuration:
 
 ### `elpaca` / `straight.el`
 
-Make sure `rassumfrassum/rustowl.py` is preserved in its subdirectory via `:files` so `rustowl-eglot-bundled-preset-file` can locate it in the build directory.
+Include `rassumfrassum/rustowl.py` in `:files` so it is preserved in the build directory.
 
 With `elpaca` (and `elpaca-use-package-mode`):
 
@@ -88,53 +79,9 @@ With `straight.el`:
   (rustowl-eglot-setup))
 ```
 
-### Installing the `rassumfrassum` preset globally (optional)
+### Usage
 
-`rustowl-eglot-setup` automatically passes the path to the bundled `rassumfrassum/rustowl.py` to `rass`, so no manual copy is required.
-
-If you also want to invoke `rass rustowl` from the command line or `C-u M-x eglot RET rass rustowl RET`, install the preset into `~/.config/rassumfrassum/rustowl.py`:
-
-```elisp
-M-x rustowl-eglot-install-rass-preset
-```
-
-(Pass a prefix arg `C-u M-x rustowl-eglot-install-rass-preset` to symlink instead of copying.)
-
-### Manual `eglot-server-programs` configuration
-
-If you prefer not to call `(rustowl-eglot-setup)`:
-
-```elisp
-(with-eval-after-load 'eglot
-  (add-to-list 'eglot-server-programs
-               `((rust-ts-mode rust-mode rustic-mode)
-                 . ,(rustowl-eglot-rass-command))))
-
-(add-hook 'eglot-managed-mode-hook #'rustowl-eglot--maybe-enable)
-```
-
-Or to compose additional servers on top of `rust-analyzer` + `rustowl` (such as `typos-lsp`):
-
-```elisp
-(setq rustowl-eglot-extra-servers '(("typos-lsp")))
-(rustowl-eglot-setup)
-```
-
-### Passing `rust-analyzer` settings via `eglot-workspace-configuration`
-
-`rassumfrassum` forwards `workspace/configuration` and `initializationOptions` to `rust-analyzer` (and supports per-server overrides under a `"rass"` key if needed), so standard Eglot `rust-analyzer` configuration continues to work unchanged:
-
-```elisp
-(setq-default eglot-workspace-configuration
-              '(:rust-analyzer (:check (:command "clippy"))))
-```
-
-### Custom executable paths in the preset
-
-The `rassumfrassum/rustowl.py` preset honors two optional environment variables:
-
-- `RASS_RUST_ANALYZER` — override `rust-analyzer` command (default: `rust-analyzer`).
-- `RASS_RUSTOWL` — override `rustowl` command (default: `rustowl`).
+Open a Rust file in a Cargo workspace and start Eglot (`M-x eglot` or `eglot-ensure`). `rustowl-eglot-mode` activates automatically: rest point on a variable for ~1 second to see ownership/lifetime underlines, and save the buffer to re-run analysis.
 
 ## Commands
 
@@ -175,17 +122,27 @@ All decoration categories have customizable faces under `M-x customize-group RET
 - `rustowl-eglot-outlive-face` (`outlive`) — red wavy underline
 - `rustowl-eglot-shared-mut-face` (`shared_mut`) — inherits `rustowl-eglot-outlive-face`
 
+## Advanced Configuration
+
+Everything below is optional and not required for standard setups.
+
+- **Install the preset globally**: `rustowl-eglot-setup` already passes the bundled preset path to `rass`. Run `M-x rustowl-eglot-install-rass-preset` (with `C-u` to symlink) only if you want to invoke `rass rustowl` from the shell / `C-u M-x eglot`, or customize a copy in `~/.config/rassumfrassum/rustowl.py` (which `rustowl-eglot` automatically prefers once present).
+- **Configure `rust-analyzer`**: Standard `eglot-workspace-configuration` settings are forwarded by `rassumfrassum` unchanged:
+  ```elisp
+  (setq-default eglot-workspace-configuration
+                '(:rust-analyzer (:check (:command "clippy"))))
+  ```
+- **Compose extra servers**: Set `rustowl-eglot-extra-servers` before calling `(rustowl-eglot-setup)` (e.g. `(setq rustowl-eglot-extra-servers '(("typos-lsp")))`).
+- **Override binary paths**: The preset honors `RASS_RUST_ANALYZER` and `RASS_RUSTOWL` environment variables (defaulting to `rust-analyzer` and `rustowl`).
+- **Manual `eglot-server-programs`**: If you skip `(rustowl-eglot-setup)`, register `((rust-ts-mode :language-id "rust") (rust-mode :language-id "rust") (rustic-mode :language-id "rust"))` with `(rustowl-eglot-rass-command)` and add `rustowl-eglot--maybe-enable` to `eglot-managed-mode-hook`.
+
 ## Development & Testing
 
 ```bash
-make compile
-make checkdoc
-make test-elisp
-make test-python RASS_DIR=/path/to/rassumfrassum
-make test-e2e RASS_DIR=/path/to/rassumfrassum
+make all
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for coding guidelines and AI-assisted contribution disclosure conventions.
+If running against an uninstalled `rassumfrassum` checkout, pass `RASS_DIR=/path/to/rassumfrassum` to `make test-python` / `make test-e2e`. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and AI-assisted contribution conventions.
 
 ## License
 
