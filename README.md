@@ -30,7 +30,29 @@ Emacs **Eglot** integration for [RustOwl](https://github.com/cordx56/rustowl) â€
 
 ## Installation & Quick Start
 
-### `use-package` (with `:vc`, Emacs 30+) or local checkout
+### `use-package` with `:vc` (Emacs 30+)
+
+`package-vc` clones the full repository (including `rassumfrassum/rustowl.py`), so no `:files` specification is needed. `:rev :newest` tracks the latest commit on the default branch (`:vc` otherwise defaults to `:last-release`):
+
+```elisp
+(use-package rustowl-eglot
+  :vc (:url "https://github.com/IceAsteroid/rustowl-eglot" :rev :newest)
+  :after eglot
+  :config
+  (rustowl-eglot-setup))
+```
+
+On Emacs 29.1+, you can also install via `M-x package-vc-install RET https://github.com/IceAsteroid/rustowl-eglot RET` and configure it with `(use-package rustowl-eglot :after eglot :config (rustowl-eglot-setup))`.
+
+### Local checkout (Emacs 29.1+)
+
+Clone the repository first:
+
+```bash
+git clone https://github.com/IceAsteroid/rustowl-eglot.git /path/to/rustowl-eglot
+```
+
+Then add it to your Emacs configuration:
 
 ```elisp
 (use-package rustowl-eglot
@@ -42,12 +64,25 @@ Emacs **Eglot** integration for [RustOwl](https://github.com/cordx56/rustowl) â€
 
 ### `elpaca` / `straight.el`
 
-Make sure `rassumfrassum/rustowl.py` is included in `:files` if your package manager copies files into a build directory:
+Make sure `rassumfrassum/rustowl.py` is preserved in its subdirectory via `:files` so `rustowl-eglot-bundled-preset-file` can locate it in the build directory.
+
+With `elpaca` (and `elpaca-use-package-mode`):
 
 ```elisp
 (use-package rustowl-eglot
   :ensure (:host github :repo "IceAsteroid/rustowl-eglot"
            :files ("*.el" ("rassumfrassum" "rassumfrassum/*.py")))
+  :after eglot
+  :config
+  (rustowl-eglot-setup))
+```
+
+With `straight.el`:
+
+```elisp
+(use-package rustowl-eglot
+  :straight (:host github :repo "IceAsteroid/rustowl-eglot"
+             :files ("*.el" ("rassumfrassum" "rassumfrassum/*.py")))
   :after eglot
   :config
   (rustowl-eglot-setup))
