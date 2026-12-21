@@ -218,6 +218,34 @@
     (should (null rustowl-eglot--cursor-timer))
     (should (null rustowl-eglot--overlays))))
 
+(ert-deftest rustowl-eglot-test-inactive-buffer-timer-reset ()
+  "Clear expired idle timer for inactive buffers so returning re-arms it."
+  (with-temp-buffer
+    (let ((rust-buf (current-buffer))
+          (cursor-calls 0))
+      (insert "let x = 1;")
+      (rustowl-eglot-mode 1)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot-cursor)
+                     (lambda () (cl-incf cursor-calls))))
+            ;; Simulate the idle timer firing while another buffer is active.
+            (should (timerp rustowl-eglot--cursor-timer))
+            (cancel-timer rustowl-eglot--cursor-timer)
+            (with-temp-buffer
+              (rustowl-eglot--cursor-call-in rust-buf))
+            (should (= cursor-calls 0))
+            (should (null rustowl-eglot--cursor-timer))
+            ;; Returning without moving point should re-arm the idle timer.
+            (let ((this-command 'other-window))
+              (rustowl-eglot--post-command))
+            (should (timerp rustowl-eglot--cursor-timer))
+            ;; Firing while active clears the timer and triggers cursor request.
+            (cancel-timer rustowl-eglot--cursor-timer)
+            (rustowl-eglot--cursor-call-in rust-buf)
+            (should (= cursor-calls 1))
+            (should (null rustowl-eglot--cursor-timer)))
+        (rustowl-eglot-mode -1)))))
+
 (ert-deftest rustowl-eglot-test-eldoc-function ()
   "Verify `rustowl-eglot-eldoc-function' reports overlay hover text at point."
   (with-temp-buffer

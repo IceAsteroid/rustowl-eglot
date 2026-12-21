@@ -467,12 +467,12 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
 
 (defun rustowl-eglot--cursor-call-in (buffer)
   "Trigger `rustowl-eglot-cursor' in BUFFER when it is still active."
-  (when (and (buffer-live-p buffer)
-             (eq buffer (current-buffer)))
-    (with-current-buffer buffer
-      (setq rustowl-eglot--cursor-timer nil)
-      (when (and rustowl-eglot-mode rustowl-eglot-enable-cursor)
-        (rustowl-eglot-cursor)))))
+  (when (buffer-live-p buffer)
+    (let ((active (eq buffer (current-buffer))))
+      (with-current-buffer buffer
+        (setq rustowl-eglot--cursor-timer nil)
+        (when (and active rustowl-eglot-mode rustowl-eglot-enable-cursor)
+          (rustowl-eglot-cursor))))))
 
 (defun rustowl-eglot--reset-cursor-timer ()
   "Reset RustOwl's buffer-local idle timer and clear stale overlays."
