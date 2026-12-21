@@ -1,0 +1,277 @@
+;;; rustowl-eglot-test.el --- ERT tests for rustowl-eglot.el -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Unit tests for `rustowl-eglot'.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'rustowl-eglot)
+
+(defun rustowl-eglot-test--make-deco (type &optional overlapped hover-text
+                                           s-line s-char e-line e-char)
+  "Build a plist mimicking a JSON-RPC decoded RustOwl decoration."
+  (list :type type
+        :range (list :start (list :line (or s-line 0) :character (or s-char 0))
+                     :end (list :line (or e-line 0) :character (or e-char 2)))
+        :hover_text (or hover-text (format "hover for %s" type))
+        :overlapped (if overlapped t :json-false)))
+
+(ert-deftest rustowl-eglot-test-line-and-column ()
+  (with-temp-buffer
+    (insert "line1\nline2\nαβγ\n")
+    (goto-char (point-min))
+    (should (= (rustowl-eglot--line-number-at-pos) 0))
+    (should (= (rustowl-eglot--current-column) 0))
+    (forward-char 3)
+    (should (= (rustowl-eglot--current-column) 3))
+    (forward-line 1)
+    (should (= (rustowl-eglot--line-number-at-pos) 1))
+    (should (= (rustowl-eglot--current-column) 0))
+    ;; Unicode characters: 1 char per scalar value (matches Rust `chars()')
+    (forward-line 1)
+    (forward-char 2)
+    (should (= (rustowl-eglot--line-number-at-pos) 2))
+    (should (= (rustowl-eglot--current-column) 2))))
+
+(ert-deftest rustowl-eglot-test-line-col-to-pos ()
+  (with-temp-buffer
+    (insert "abc\ndef\nghi")
+    (should (= (rustowl-eglot--line-col-to-pos 0 0) (point-min)))
+    (let ((pos (rustowl-eglot--line-col-to-pos 1 2)))
+      (goto-char pos)
+      (should (= (rustowl-eglot--line-number-at-pos) 1))
+      (should (= (rustowl-eglot--current-column) 2)))
+    ;; Out-of-bounds clamping
+    (should (= (rustowl-eglot--line-col-to-pos 99 0) (point-max)))
+    (should (= (rustowl-eglot--line-col-to-pos 0 99) (+ (point-min) 3)))
+    ;; Negative values error
+    (should-error (rustowl-eglot--line-col-to-pos -1 0))
+    (should-error (rustowl-eglot--line-col-to-pos 0 -1))))
+
+(ert-deftest rustowl-eglot-test-json-false-overlapped ()
+  "Ensure `:json-false' (JSON false in `jsonrpc') is NOT treated as overlapped."
+  (with-temp-buffer
+    (insert "let x = String::new();")
+    (let ((resp (list :is_analyzed t
+                      :status "finished"
+                      :decorations
+                      (vector
+                       (rustowl-eglot-test--make-deco
+                        "definitely_live" nil "x lives" 0 0 0 5)
+                       (rustowl-eglot-test--make-deco
+                        "imm_borrow" t "hidden overlapped" 0 6 0 10)))))
+      (rustowl-eglot--apply-response resp)
+      (should (= (length rustowl-eglot--overlays) 1))
+      (let ((ov (car rustowl-eglot--overlays)))
+        (should (eq (overlay-get ov 'face) 'rustowl-eglot-lifetime-face))
+        (should (equal (overlay-get ov 'help-echo) "x lives"))
+        (should (= (overlay-start ov) 1))
+        (should (= (overlay-end ov) 6))))))
+
+(ert-deftest rustowl-eglot-test-all-v04-decoration-types ()
+  "In v0.4+, legacy `lifetime' is ignored while CFG types are rendered."
+  (with-temp-buffer
+    (insert "0123456789abcdef")
+    (let ((resp
+           (list
+            :is_analyzed t
+            :status "finished"
+            :decorations
+            (vector
+             (rustowl-eglot-test--make-deco "lifetime" nil "legacy" 0 0 0 2)
+             (rustowl-eglot-test--make-deco "definitely_live" nil nil 0 0 0 2)
+             (rustowl-eglot-test--make-deco "maybe_initialized" nil nil 0 2 0 4)
+             (rustowl-eglot-test--make-deco "imm_borrow" nil nil 0 4 0 6)
+             (rustowl-eglot-test--make-deco "mut_borrow" nil nil 0 6 0 8)
+             (rustowl-eglot-test--make-deco "move" nil nil 0 8 0 10)
+             (rustowl-eglot-test--make-deco "call" nil nil 0 10 0 12)
+             (rustowl-eglot-test--make-deco "outlive" nil nil 0 12 0 14)
+             (rustowl-eglot-test--make-deco "shared_mut" nil nil 0 14 0 16)))))
+      (rustowl-eglot--apply-response resp)
+      (let ((faces (mapcar (lambda (ov) (overlay-get ov 'face))
+                           rustowl-eglot--overlays)))
+        (should (= (length faces) 8))
+        (should (memq 'rustowl-eglot-lifetime-face faces))
+        (should (= (cl-count 'rustowl-eglot-lifetime-face faces) 1))
+        (should (memq 'rustowl-eglot-maybe-initialized-face faces))
+        (should (memq 'rustowl-eglot-imm-borrow-face faces))
+        (should (memq 'rustowl-eglot-mut-borrow-face faces))
+        (should (memq 'rustowl-eglot-move-face faces))
+        (should (memq 'rustowl-eglot-call-face faces))
+        (should (memq 'rustowl-eglot-outlive-face faces))
+        (should (memq 'rustowl-eglot-shared-mut-face faces))))))
+
+(ert-deftest rustowl-eglot-test-v03-legacy-lifetime-fallback ()
+  "In v0.3.x (no CFG liveness types), `lifetime' renders with lifetime face."
+  (with-temp-buffer
+    (insert "let x = 1;")
+    (let ((resp (list :is_analyzed t
+                      :status "finished"
+                      :decorations
+                      (vector
+                       (rustowl-eglot-test--make-deco
+                        "lifetime" nil "lifetime of x" 0 0 0 5)))))
+      (rustowl-eglot--apply-response resp)
+      (should (= (length rustowl-eglot--overlays) 1))
+      (should (eq (overlay-get (car rustowl-eglot--overlays) 'face)
+                  'rustowl-eglot-lifetime-face)))))
+
+(ert-deftest rustowl-eglot-test-stale-response-discarded ()
+  "Async responses arriving after cursor movement must be ignored."
+  (with-temp-buffer
+    (insert "let x = 1;\nlet y = 2;\n")
+    (goto-char (point-min))
+    (let ((rustowl-eglot-mode t)
+          (captured-cb nil)
+          (fake-server (list 'fake-server)))
+      (cl-letf (((symbol-function 'rustowl-eglot--server)
+                 (lambda () fake-server))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn _method _params &rest args)
+                   (setq captured-cb (plist-get args :success-fn)))))
+        (rustowl-eglot--send-cursor
+         '(:position (:line 0 :character 0) :document (:uri "file:///a.rs")))
+        (should (functionp captured-cb))
+        ;; Move point before callback fires
+        (forward-char 5)
+        (funcall captured-cb
+                 (list :is_analyzed t
+                       :status "finished"
+                       :decorations
+                       (vector (rustowl-eglot-test--make-deco
+                                "definitely_live" nil nil 0 0 0 4))))
+        (should (null rustowl-eglot--overlays))))))
+
+(ert-deftest rustowl-eglot-test-method-not-found-caching ()
+  "Servers rejecting `rustowl/cursor' or `rustowl/analyze' with -32601 are cached."
+  (let ((rustowl-eglot--unsupported-cursor-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'plain-ra))
+        (calls 0))
+    (with-temp-buffer
+      (insert "fn main() {}")
+      (cl-letf (((symbol-function 'rustowl-eglot--server)
+                 (lambda () fake-server))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn _method _params &rest args)
+                   (cl-incf calls)
+                   (funcall (plist-get args :error-fn)
+                            '(:code -32601 :message "Method not found")))))
+        ;; First cursor call hits server and caches unsupported
+        (rustowl-eglot--send-cursor
+         '(:position (:line 0 :character 0) :document (:uri "file:///a.rs")))
+        (should (= calls 1))
+        (should (gethash fake-server rustowl-eglot--unsupported-cursor-servers))
+        ;; Second cursor call is skipped
+        (rustowl-eglot--send-cursor
+         '(:position (:line 0 :character 0) :document (:uri "file:///a.rs")))
+        (should (= calls 1))
+        ;; First analyze call hits server and caches unsupported
+        (rustowl-eglot--analyze-request)
+        (should (= calls 2))
+        (should (gethash fake-server rustowl-eglot--unsupported-analyze-servers))
+        ;; Second analyze call is skipped
+        (rustowl-eglot--analyze-request)
+        (should (= calls 2))))))
+
+(ert-deftest rustowl-eglot-test-analyze-sends-empty-hash-table ()
+  "Verify `rustowl/analyze' passes an empty hash-table (serializes to `{}`)."
+  (let ((rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (sent-method nil)
+        (sent-params nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'rustowl-eglot--server)
+                 (lambda () fake-server))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method params &rest _args)
+                   (setq sent-method method
+                         sent-params params))))
+        (rustowl-eglot--analyze-request)
+        (should (eq sent-method :rustowl/analyze))
+        (should (hash-table-p sent-params))
+        (should (equal (jsonrpc--json-encode sent-params) "{}"))))))
+
+(ert-deftest rustowl-eglot-test-minor-mode-hooks-and-cleanup ()
+  "Enabling/disabling `rustowl-eglot-mode' manages buffer-local hooks cleanly."
+  (with-temp-buffer
+    (insert "fn main() {}")
+    (rustowl-eglot-mode 1)
+    (should (memq #'rustowl-eglot--post-command post-command-hook))
+    (should (memq #'rustowl-eglot--analyze-request after-save-hook))
+    (should (timerp rustowl-eglot--cursor-timer))
+    ;; Verify save hook depth places analyze AFTER default depth-0 eglot didSave
+    (add-hook 'after-save-hook #'ignore nil t)
+    (let ((pos-eglot (cl-position #'ignore after-save-hook))
+          (pos-owl (cl-position #'rustowl-eglot--analyze-request after-save-hook)))
+      (should (< pos-eglot pos-owl)))
+    (rustowl-eglot--make-overlay 1 4 'rustowl-eglot-lifetime-face "hi")
+    (should (= (length rustowl-eglot--overlays) 1))
+    (rustowl-eglot-mode -1)
+    (should-not (memq #'rustowl-eglot--post-command post-command-hook))
+    (should-not (memq #'rustowl-eglot--analyze-request after-save-hook))
+    (should (null rustowl-eglot--cursor-timer))
+    (should (null rustowl-eglot--overlays))))
+
+(ert-deftest rustowl-eglot-test-eldoc-function ()
+  "Verify `rustowl-eglot-eldoc-function' reports overlay hover text at point."
+  (with-temp-buffer
+    (insert "let x = 1;")
+    (goto-char 2)
+    (let ((rustowl-eglot-mode t)
+          (reported nil))
+      (rustowl-eglot--make-overlay 1 6 'rustowl-eglot-lifetime-face
+                                   "variable `x' definitely lives here")
+      (rustowl-eglot-eldoc-function
+       (lambda (doc &rest _props) (setq reported doc)))
+      (should (equal reported "variable `x' definitely lives here")))))
+
+(ert-deftest rustowl-eglot-test-rass-command-and-setup ()
+  "Verify `rustowl-eglot-rass-command' and idempotent `rustowl-eglot-setup'."
+  (let ((rustowl-eglot-rass-program "rass")
+        (rustowl-eglot-rass-preset "/tmp/rustowl.py")
+        (rustowl-eglot-rass-options '("--quiet-server"))
+        (rustowl-eglot-extra-servers '(("typos-lsp")))
+        (eglot-server-programs (copy-sequence eglot-server-programs))
+        (eglot-managed-mode-hook nil))
+    (should (equal (rustowl-eglot-rass-command)
+                   '("rass" "--quiet-server" "/tmp/rustowl.py" "--" "typos-lsp")))
+    (rustowl-eglot-setup)
+    (rustowl-eglot-setup)
+    (let ((expected-modes (rustowl-eglot--eglot-mode-spec)))
+      (should (= (cl-count-if
+                  (lambda (e) (equal (car e) expected-modes))
+                  eglot-server-programs)
+                 1))
+      (should (equal (cdr (assoc expected-modes eglot-server-programs))
+                     '("rass" "--quiet-server" "/tmp/rustowl.py" "--" "typos-lsp"))))
+    (should (memq #'rustowl-eglot--maybe-enable eglot-managed-mode-hook))))
+
+(ert-deftest rustowl-eglot-test-bundled-preset-exists ()
+  (let ((preset (rustowl-eglot-bundled-preset-file)))
+    (should (stringp preset))
+    (should (file-exists-p preset))
+    (should (string-suffix-p "rassumfrassum/rustowl.py" preset))))
+
+(ert-deftest rustowl-eglot-test-install-rass-preset ()
+  (let ((tmpdir (make-temp-file "rustowl-preset-install-" t)))
+    (unwind-protect
+        (progn
+          ;; Copy mode
+          (let ((dest (rustowl-eglot-install-rass-preset tmpdir nil)))
+            (should (file-exists-p dest))
+            (should-not (file-symlink-p dest)))
+          ;; Symlink mode
+          (let ((dest (rustowl-eglot-install-rass-preset tmpdir t)))
+            (should (file-symlink-p dest))
+            (should (equal (file-truename dest)
+                           (file-truename (rustowl-eglot-bundled-preset-file))))))
+      (delete-directory tmpdir t))))
+
+(provide 'rustowl-eglot-test)
+;;; rustowl-eglot-test.el ends here
