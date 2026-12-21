@@ -153,7 +153,7 @@ Everything below is optional and not required for standard setups.
 make all
 ```
 
-If running against an uninstalled `rassumfrassum` checkout, pass `RASS_DIR=/path/to/rassumfrassum` to `make test-python` / `make test-e2e`. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and AI-assisted contribution conventions.
+To test against a local `rassumfrassum` Git clone instead of an installed package, pass `make all RASS_DIR=/path/to/rassumfrassum`. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and AI-assisted contribution conventions.
 
 ## License
 

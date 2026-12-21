@@ -26,7 +26,15 @@ Or run everything at once:
 make all
 ```
 
-If `rassumfrassum` is not installed in your active Python environment, you can point `RASS_DIR` at a local checkout:
+`make test` runs three test suites that can also be invoked individually:
+
+```bash
+make test-elisp   # Run ERT unit tests (no rassumfrassum required)
+make test-python  # Run Python preset & multiplexer tests
+make test-e2e     # Run live Emacs Eglot + rassumfrassum E2E test
+```
+
+If `rassumfrassum` is not installed in your active Python environment, you can point `RASS_DIR` at a local Git clone:
 
 ```bash
 make test RASS_DIR=/path/to/rassumfrassum
