@@ -203,18 +203,18 @@
     (insert "fn main() {}")
     (rustowl-eglot-mode 1)
     (should (memq #'rustowl-eglot--post-command post-command-hook))
-    (should (memq #'rustowl-eglot--analyze-request after-save-hook))
+    (should (memq #'rustowl-eglot--after-save after-save-hook))
     (should (timerp rustowl-eglot--cursor-timer))
-    ;; Verify save hook depth places analyze AFTER default depth-0 eglot didSave
+    ;; Verify save hook depth places analyze/refresh AFTER default depth-0 eglot didSave
     (add-hook 'after-save-hook #'ignore nil t)
     (let ((pos-eglot (cl-position #'ignore after-save-hook))
-          (pos-owl (cl-position #'rustowl-eglot--analyze-request after-save-hook)))
+          (pos-owl (cl-position #'rustowl-eglot--after-save after-save-hook)))
       (should (< pos-eglot pos-owl)))
     (rustowl-eglot--make-overlay 1 4 'rustowl-eglot-lifetime-face "hi")
     (should (= (length rustowl-eglot--overlays) 1))
     (rustowl-eglot-mode -1)
     (should-not (memq #'rustowl-eglot--post-command post-command-hook))
-    (should-not (memq #'rustowl-eglot--analyze-request after-save-hook))
+    (should-not (memq #'rustowl-eglot--after-save after-save-hook))
     (should (null rustowl-eglot--cursor-timer))
     (should (null rustowl-eglot--overlays))))
 
@@ -243,6 +243,222 @@
             (cancel-timer rustowl-eglot--cursor-timer)
             (rustowl-eglot--cursor-call-in rust-buf)
             (should (= cursor-calls 1))
+            (should (null rustowl-eglot--cursor-timer)))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-save-rearms-cursor-timer ()
+  "Saving clears stale overlays and re-arms the cursor timer at same point."
+  (with-temp-buffer
+    (insert "let x = 1;")
+    (goto-char (+ (point-min) 4))
+    (rustowl-eglot-mode 1)
+    (unwind-protect
+        (let ((analyze-calls 0))
+          ;; Simulate stale overlays already rendered with no pending timer.
+          (rustowl-eglot--cancel-timer)
+          (rustowl-eglot--make-overlay 1 5 'rustowl-eglot-lifetime-face "stale")
+          (should (= (length rustowl-eglot--overlays) 1))
+          (should (null rustowl-eglot--cursor-timer))
+          (cl-letf (((symbol-function 'rustowl-eglot--analyze-request)
+                     (lambda (&optional _interactive-p)
+                       (cl-incf analyze-calls))))
+            (rustowl-eglot--after-save)
+            (should (= analyze-calls 1))
+            (should (null rustowl-eglot--overlays))
+            (should (timerp rustowl-eglot--cursor-timer))
+            ;; Even with analyze-on-save disabled, saving still re-arms cursor refresh.
+            (rustowl-eglot--cancel-timer)
+            (let ((rustowl-eglot-analyze-on-save nil))
+              (rustowl-eglot--after-save))
+            (should (= analyze-calls 1))
+            (should (timerp rustowl-eglot--cursor-timer))))
+      (rustowl-eglot-mode -1))))
+
+(ert-deftest rustowl-eglot-test-analyze-success-schedules-refresh ()
+  "Successful `rustowl/analyze' schedules refresh if timer already expired."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (captured-cb nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (rustowl-eglot-mode 1)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn _method _params &rest args)
+                       (setq captured-cb (plist-get args :success-fn)))))
+            (rustowl-eglot--cancel-timer)
+            (rustowl-eglot--analyze-request)
+            (should (functionp captured-cb))
+            (funcall captured-cb (make-hash-table))
+            (should (equal rustowl-eglot--status "analyzing"))
+            (should (timerp rustowl-eglot--cursor-timer)))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-progress-end-triggers-refresh ()
+  "Track RustOwl `$/progress' tokens, avoid polling, and refresh on `end'."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (captured-cb nil)
+        (cursor-calls 0)
+        (eglot-report-progress nil))
+    (with-temp-buffer
+      (let ((rust-buf (current-buffer)))
+        (insert "let x = 1;")
+        (set-buffer-modified-p nil)
+        (rustowl-eglot-mode 1)
+        (rustowl-eglot--cancel-timer)
+        (unwind-protect
+            (cl-letf (((symbol-function 'rustowl-eglot--server)
+                       (lambda () fake-server))
+                      ((symbol-function 'jsonrpc-async-request)
+                       (lambda (_conn _method _params &rest args)
+                         (setq captured-cb (plist-get args :success-fn)))))
+              ;; Non-RustOwl progress notifications (e.g. rust-analyzer) are ignored.
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "rustAnalyzer/Indexing"
+               :value '(:kind "begin" :title "Indexing"))
+              (should-not (rustowl-eglot--server-progress-active-p fake-server))
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "rustAnalyzer/Indexing"
+               :value '(:kind "end"))
+              (should (null rustowl-eglot--cursor-timer))
+
+              ;; RustOwl progress begin with integer token 0 is tracked.
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token 0
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (should (rustowl-eglot--server-progress-active-p fake-server))
+
+              ;; While RustOwl progress is active, an `analyzing' cursor reply
+              ;; does not start a polling retry timer.
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+              (funcall captured-cb
+                       (list :is_analyzed :json-false
+                             :status "analyzing"
+                             :decorations []))
+              (should (equal rustowl-eglot--status "analyzing"))
+              (should (null rustowl-eglot--cursor-timer))
+              (should (= rustowl-eglot--retry-count 0))
+
+              ;; Progress end while buffer has unsaved edits (cancellation) is ignored.
+              (set-buffer-modified-p t)
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token 0
+               :value '(:kind "end"))
+              (should-not (rustowl-eglot--server-progress-active-p fake-server))
+              (should (null rustowl-eglot--cursor-timer))
+
+              ;; Progress end while buffer is saved schedules a refresh timer.
+              (set-buffer-modified-p nil)
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token 1
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token 1
+               :value '(:kind "end"))
+              (should-not (rustowl-eglot--server-progress-active-p fake-server))
+              (should (timerp rustowl-eglot--cursor-timer))
+
+              ;; Firing the scheduled timer invokes `rustowl-eglot-cursor'.
+              (cancel-timer rustowl-eglot--cursor-timer)
+              (cl-letf (((symbol-function 'rustowl-eglot-cursor)
+                         (lambda () (cl-incf cursor-calls))))
+                (rustowl-eglot--cursor-call-in rust-buf))
+              (should (= cursor-calls 1))
+              (should (null rustowl-eglot--cursor-timer)))
+          (rustowl-eglot-mode -1))))))
+
+(ert-deftest rustowl-eglot-test-analyzing-retry-fallback ()
+  "Retry `rustowl/cursor' while analyzing when no `$/progress' token is active."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (captured-cb nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn _method _params &rest args)
+                       (setq captured-cb (plist-get args :success-fn)))))
+            ;; Analyzing reply without progress token schedules a bounded retry.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed :json-false
+                           :status "analyzing"
+                           :decorations []))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (should (= rustowl-eglot--retry-count 1))
+            (rustowl-eglot--cancel-timer)
+
+            ;; Finished reply renders overlays, resets retry count, and stops retrying.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed t
+                           :status "finished"
+                           :decorations
+                           (vector (rustowl-eglot-test--make-deco
+                                    "definitely_live" nil "x lives" 0 0 0 5))))
+            (should (= (length rustowl-eglot--overlays) 1))
+            (should (null rustowl-eglot--cursor-timer))
+            (should (= rustowl-eglot--retry-count 0))
+
+            ;; Error reply does not retry.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (null rustowl-eglot--cursor-timer))
+            (should (= rustowl-eglot--retry-count 0))
+
+            ;; Retry count stops at `rustowl-eglot--max-retries'.
+            (setq rustowl-eglot--retry-count rustowl-eglot--max-retries)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed :json-false
+                           :status "analyzing"
+                           :decorations []))
+            (should (null rustowl-eglot--cursor-timer))
+
+            ;; RustOwl v0.3.x (no `:status', `:is_analyzed :json-false') retries when saved,
+            ;; but not when buffer has unsaved edits.
+            (setq rustowl-eglot--retry-count 0)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed :json-false :decorations []))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (should (= rustowl-eglot--retry-count 1))
+            (rustowl-eglot--cancel-timer)
+
+            (set-buffer-modified-p t)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall captured-cb
+                     (list :is_analyzed :json-false :decorations []))
             (should (null rustowl-eglot--cursor-timer)))
         (rustowl-eglot-mode -1)))))
 

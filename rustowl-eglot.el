@@ -183,6 +183,17 @@ Each element is a list of strings representing one server command, e.g.
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `rustowl-eglot.el'.")
 
+(defconst rustowl-eglot--progress-refresh-delay 0.05
+  "Seconds to wait after a RustOwl `$/progress' end before refreshing.
+Allows RustOwl's backend to finish updating its status after completing
+work-done progress.")
+
+(defconst rustowl-eglot--retry-interval 0.5
+  "Seconds between fallback `rustowl/cursor' retries while analyzing.")
+
+(defconst rustowl-eglot--max-retries 120
+  "Maximum number of fallback `rustowl/cursor' retries per analysis.")
+
 (defvar rustowl-eglot--unsupported-cursor-servers
   (make-hash-table :test #'eq :weakness 'key)
   "Eglot servers known to reject `rustowl/cursor' with MethodNotFound.")
@@ -191,14 +202,21 @@ Each element is a list of strings representing one server command, e.g.
   (make-hash-table :test #'eq :weakness 'key)
   "Eglot servers known to reject `rustowl/analyze' with MethodNotFound.")
 
+(defvar rustowl-eglot--progress-tokens
+  (make-hash-table :test #'eq :weakness 'key)
+  "Eglot servers mapped to lists of active RustOwl `$/progress' tokens.")
+
 (defvar-local rustowl-eglot--overlays nil
   "List of currently active RustOwl overlays in this buffer.")
 
 (defvar-local rustowl-eglot--cursor-timer nil
-  "Idle timer for triggering `rustowl/cursor' in this buffer.")
+  "Timer for triggering `rustowl/cursor' in this buffer.")
 
 (defvar-local rustowl-eglot--request-id 0
   "Monotonic counter used to discard stale async `rustowl/cursor' replies.")
+
+(defvar-local rustowl-eglot--retry-count 0
+  "Number of fallback `rustowl/cursor' retries performed at current position.")
 
 (defvar-local rustowl-eglot--last-point nil
   "Point at the time overlays or timer were last updated.")
@@ -386,12 +404,15 @@ is available or if the server rejects the method."
          :success-fn
          (lambda (response)
            (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (when (and (= req-id rustowl-eglot--request-id)
-                          (= pt (point))
-                          (= tick (buffer-chars-modified-tick))
-                          (or rustowl-eglot-mode interactive-p))
-                 (rustowl-eglot--apply-response response)))))
+             (let ((active (rustowl-eglot--buffer-active-p buf)))
+               (with-current-buffer buf
+                 (when (and (= req-id rustowl-eglot--request-id)
+                            (= pt (point))
+                            (= tick (buffer-chars-modified-tick))
+                            (or rustowl-eglot-mode interactive-p))
+                   (rustowl-eglot--apply-response response)
+                   (rustowl-eglot--maybe-retry-cursor
+                    server response active))))))
          :error-fn
          (lambda (err)
            (when (rustowl-eglot--method-not-found-p err)
@@ -438,9 +459,26 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
          :success-fn
          (lambda (_response)
            (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (setq rustowl-eglot--status "analyzing")
-               (force-mode-line-update))))
+             (let ((active (rustowl-eglot--buffer-active-p buf)))
+               (with-current-buffer buf
+                 (setq rustowl-eglot--status "analyzing")
+                 (force-mode-line-update)
+                 ;; If the cursor timer already fired before `rustowl/analyze'
+                 ;; returned (e.g. a very short cursor timeout beating
+                 ;; RustOwl's startup delay) or `rustowl-eglot-analyze' was
+                 ;; invoked manually without `$/progress', ensure a follow-up
+                 ;; cursor refresh is scheduled.
+                 (when (and active
+                            rustowl-eglot-mode
+                            rustowl-eglot-enable-cursor
+                            (not (buffer-modified-p))
+                            (null rustowl-eglot--cursor-timer)
+                            (not (rustowl-eglot--server-progress-active-p
+                                  server)))
+                   (setq rustowl-eglot--retry-count 0)
+                   (rustowl-eglot--schedule-cursor-refresh
+                    (max rustowl-eglot-cursor-timeout
+                         rustowl-eglot--retry-interval)))))))
          :error-fn
          (lambda (err)
            (when (rustowl-eglot--method-not-found-p err)
@@ -457,10 +495,31 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
   (interactive)
   (rustowl-eglot--analyze-request t))
 
-;;; Timer & lifecycle hooks
+;;; Timer, progress & lifecycle hooks
+
+(defun rustowl-eglot--buffer-active-p (buffer)
+  "Return non-nil if BUFFER is the currently active buffer."
+  (or (eq buffer (current-buffer))
+      (eq buffer (window-buffer (selected-window)))))
+
+(defun rustowl-eglot--server-progress-active-p (server)
+  "Return non-nil if SERVER has an active RustOwl `$/progress' token."
+  (and server (not (null (gethash server rustowl-eglot--progress-tokens)))))
+
+(defun rustowl-eglot--response-analyzing-p (response)
+  "Return non-nil if cursor RESPONSE indicates analysis is still running."
+  (when (listp response)
+    (let ((status (plist-get response :status)))
+      (if (stringp status)
+          (equal status "analyzing")
+        ;; RustOwl v0.3.x may omit `:status' and only report `:is_analyzed'.
+        (and (plist-member response :is_analyzed)
+             (not (rustowl-eglot--json-true-p
+                   (plist-get response :is_analyzed)))
+             (not (buffer-modified-p)))))))
 
 (defun rustowl-eglot--cancel-timer ()
-  "Cancel the buffer-local RustOwl idle timer, if active."
+  "Cancel the buffer-local RustOwl cursor timer, if active."
   (when (timerp rustowl-eglot--cursor-timer)
     (cancel-timer rustowl-eglot--cursor-timer))
   (setq rustowl-eglot--cursor-timer nil))
@@ -474,12 +533,91 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
         (when (and active rustowl-eglot-mode rustowl-eglot-enable-cursor)
           (rustowl-eglot-cursor))))))
 
+(defun rustowl-eglot--schedule-cursor-refresh (delay)
+  "Schedule a wall-clock `rustowl/cursor' refresh after DELAY seconds.
+Uses `run-with-timer' rather than `run-with-idle-timer' because async
+callbacks may fire while Emacs is already idle."
+  (rustowl-eglot--cancel-timer)
+  (cl-incf rustowl-eglot--request-id)
+  (setq rustowl-eglot--last-point (point)
+        rustowl-eglot--last-tick (buffer-chars-modified-tick))
+  (when (and rustowl-eglot-mode rustowl-eglot-enable-cursor)
+    (setq rustowl-eglot--cursor-timer
+          (run-with-timer
+           delay
+           nil
+           #'rustowl-eglot--cursor-call-in
+           (current-buffer)))))
+
+(defun rustowl-eglot--maybe-retry-cursor (server response active)
+  "Schedule a fallback cursor retry for SERVER when RESPONSE is analyzing.
+Only retries when ACTIVE is non-nil, no RustOwl `$/progress' token is
+active on SERVER, and `rustowl-eglot--max-retries' has not been reached."
+  (if (not (rustowl-eglot--response-analyzing-p response))
+      (setq rustowl-eglot--retry-count 0)
+    (when (and active
+               rustowl-eglot-mode
+               rustowl-eglot-enable-cursor
+               (null rustowl-eglot--cursor-timer)
+               (not (rustowl-eglot--server-progress-active-p server))
+               (< rustowl-eglot--retry-count rustowl-eglot--max-retries))
+      (cl-incf rustowl-eglot--retry-count)
+      (rustowl-eglot--schedule-cursor-refresh rustowl-eglot--retry-interval))))
+
+(defun rustowl-eglot--active-server-buffer (server)
+  "Return the active `rustowl-eglot-mode' buffer associated with SERVER."
+  (let* ((win-buf (window-buffer (selected-window)))
+         (cur-buf (current-buffer))
+         (candidates (if (eq win-buf cur-buf)
+                         (list win-buf)
+                       (list win-buf cur-buf))))
+    (cl-find-if
+     (lambda (buf)
+       (and (buffer-live-p buf)
+            (with-current-buffer buf
+              (and rustowl-eglot-mode
+                   rustowl-eglot-enable-cursor
+                   (eq (rustowl-eglot--server) server)))))
+     candidates)))
+
+(defun rustowl-eglot--on-progress-end (server)
+  "Refresh cursor overlays in the active buffer after SERVER finishes."
+  (when-let* ((buf (rustowl-eglot--active-server-buffer server)))
+    (with-current-buffer buf
+      ;; Ignore progress cancellations emitted when `didChange' drops an
+      ;; in-flight analysis while the buffer has unsaved edits.
+      (unless (buffer-modified-p)
+        (setq rustowl-eglot--retry-count 0)
+        (rustowl-eglot--schedule-cursor-refresh
+         rustowl-eglot--progress-refresh-delay)))))
+
+(cl-defmethod eglot-handle-notification :after
+  (server (_method (eql $/progress)) &key token value &allow-other-keys)
+  "Track RustOwl `$/progress' notifications from SERVER.
+Refresh cursor overlays when a tracked RustOwl progress token ends.
+TOKEN and VALUE are the standard LSP `$/progress' fields."
+  (when (and (not (null token)) (listp value))
+    (pcase (plist-get value :kind)
+      ("begin"
+       (when (equal (plist-get value :title) "RustOwl")
+         (cl-pushnew token (gethash server rustowl-eglot--progress-tokens)
+                     :test #'equal)))
+      ("end"
+       (let ((tokens (gethash server rustowl-eglot--progress-tokens)))
+         (when (member token tokens)
+           (let ((remaining (cl-remove token tokens :test #'equal)))
+             (if remaining
+                 (puthash server remaining rustowl-eglot--progress-tokens)
+               (remhash server rustowl-eglot--progress-tokens)))
+           (rustowl-eglot--on-progress-end server)))))))
+
 (defun rustowl-eglot--reset-cursor-timer ()
   "Reset RustOwl's buffer-local idle timer and clear stale overlays."
   (rustowl-eglot--cancel-timer)
   (cl-incf rustowl-eglot--request-id)
   (rustowl-eglot-clear-overlays)
-  (setq rustowl-eglot--last-point (point)
+  (setq rustowl-eglot--retry-count 0
+        rustowl-eglot--last-point (point)
         rustowl-eglot--last-tick (buffer-chars-modified-tick))
   (when (and rustowl-eglot-mode rustowl-eglot-enable-cursor)
     (setq rustowl-eglot--cursor-timer
@@ -488,6 +626,14 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
            nil
            #'rustowl-eglot--cursor-call-in
            (current-buffer)))))
+
+(defun rustowl-eglot--after-save ()
+  "Trigger analysis and re-arm cursor overlays after saving a Rust buffer."
+  (when rustowl-eglot-mode
+    (when rustowl-eglot-analyze-on-save
+      (rustowl-eglot--analyze-request))
+    (when rustowl-eglot-enable-cursor
+      (rustowl-eglot--reset-cursor-timer))))
 
 (defun rustowl-eglot--post-command ()
   "Update overlays and idle timer after a command in a RustOwl buffer."
@@ -507,7 +653,8 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
   (rustowl-eglot--cancel-timer)
   (cl-incf rustowl-eglot--request-id)
   (rustowl-eglot-clear-overlays)
-  (setq rustowl-eglot--last-point nil
+  (setq rustowl-eglot--retry-count 0
+        rustowl-eglot--last-point nil
         rustowl-eglot--last-tick nil
         rustowl-eglot--status nil))
 
@@ -549,11 +696,11 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
       (progn
         (when rustowl-eglot-enable-cursor
           (add-hook 'post-command-hook #'rustowl-eglot--post-command nil t))
-        (when rustowl-eglot-analyze-on-save
+        (when (or rustowl-eglot-analyze-on-save rustowl-eglot-enable-cursor)
           ;; Depth 90 ensures `eglot--signal-textDocument/didSave' (which
           ;; flushes pending `didChange' notifications first) runs before
-          ;; `rustowl/analyze'.
-          (add-hook 'after-save-hook #'rustowl-eglot--analyze-request 90 t))
+          ;; `rustowl/analyze' and cursor refresh.
+          (add-hook 'after-save-hook #'rustowl-eglot--after-save 90 t))
         (when rustowl-eglot-eldoc
           (add-hook 'eldoc-documentation-functions
                     #'rustowl-eglot-eldoc-function nil t))
@@ -562,7 +709,7 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
         (when rustowl-eglot-enable-cursor
           (rustowl-eglot--reset-cursor-timer)))
     (remove-hook 'post-command-hook #'rustowl-eglot--post-command t)
-    (remove-hook 'after-save-hook #'rustowl-eglot--analyze-request t)
+    (remove-hook 'after-save-hook #'rustowl-eglot--after-save t)
     (remove-hook 'eldoc-documentation-functions
                  #'rustowl-eglot-eldoc-function t)
     (remove-hook 'kill-buffer-hook #'rustowl-eglot--cleanup t)

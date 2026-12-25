@@ -448,6 +448,95 @@ class TestRustOwlPreset(unittest.TestCase):
                     if stream is not None and not stream.closed:
                         stream.close()
 
+    def test_rustowl_progress_notifications_forwarded(self):
+        """RustOwl `$/progress` notifications pass through the multiplexer intact."""
+        progress_script = MOCK_RUSTOWL_SCRIPT.replace(
+            '            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})',
+            (
+                '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
+                '"params": {"token": 0, "value": {"kind": "begin", "title": "RustOwl", "percentage": 0}}})\n'
+                '            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})\n'
+                '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
+                '"params": {"token": 0, "value": {"kind": "end"}}})'
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ra_bin = Path(tmp) / "rust-analyzer"
+            owl_bin = Path(tmp) / "rustowl"
+            ra_bin.write_text(f"#!{sys.executable}\n" + MOCK_RA_SCRIPT)
+            owl_bin.write_text(f"#!{sys.executable}\n" + progress_script)
+            ra_bin.chmod(0o755)
+            owl_bin.chmod(0o755)
+
+            env = os.environ.copy()
+            env["RASS_RUST_ANALYZER"] = str(ra_bin)
+            env["RASS_RUSTOWL"] = str(owl_bin)
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "rassumfrassum",
+                    "--log-level",
+                    "warn",
+                    str(PRESET_PATH),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            try:
+                _write_lsp(
+                    proc.stdin,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "processId": None,
+                            "rootUri": f"file://{tmp}",
+                            "capabilities": {
+                                "textDocument": {},
+                                "window": {"workDoneProgress": True},
+                            },
+                            "workspaceFolders": [{"uri": f"file://{tmp}", "name": "tmp"}],
+                        },
+                    },
+                )
+                init_resp = _read_lsp(proc.stdout)
+                self.assertEqual(init_resp["id"], 1)
+                _write_lsp(proc.stdin, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+                _write_lsp(
+                    proc.stdin,
+                    {"jsonrpc": "2.0", "id": 2, "method": "rustowl/analyze", "params": {}},
+                )
+                msgs = [_read_lsp(proc.stdout) for _ in range(3)]
+                progress = [m for m in msgs if m and m.get("method") == "$/progress"]
+                replies = [m for m in msgs if m and m.get("id") == 2]
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0]["result"], {})
+                self.assertEqual(len(progress), 2)
+                self.assertEqual(progress[0]["params"]["token"], 0)
+                self.assertEqual(progress[0]["params"]["value"]["kind"], "begin")
+                self.assertEqual(progress[0]["params"]["value"]["title"], "RustOwl")
+                self.assertEqual(progress[1]["params"]["token"], 0)
+                self.assertEqual(progress[1]["params"]["value"]["kind"], "end")
+
+                _write_lsp(proc.stdin, {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None})
+                _read_lsp(proc.stdout)
+                _write_lsp(proc.stdin, {"jsonrpc": "2.0", "method": "exit", "params": None})
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
+
 
 if __name__ == "__main__":
     unittest.main()
