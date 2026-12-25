@@ -1,6 +1,6 @@
 # Contributing to rustowl-eglot
 
-Thank you for your interest in contributing to `rustowl-eglot`!
+Thank you for your interest in contributing to `rustowl-eglot`! For an overview of how RustOwl, `rassumfrassum`, and Eglot interact internally, see [docs/architecture.md](docs/architecture.md).
 
 ## Development Setup
 
