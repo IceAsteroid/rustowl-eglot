@@ -535,6 +535,657 @@
             (should (timerp rustowl-eglot--cursor-timer)))
         (rustowl-eglot-mode -1)))))
 
+(ert-deftest rustowl-eglot-test-cursor-call-in-selected-window-active ()
+  "Timer firing while another buffer is temporarily current still refreshes selected-window buffer."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (orig-win-buf (window-buffer (selected-window)))
+        (rust-buf (generate-new-buffer " *rustowl-selected-win-test*"))
+        (other-buf (generate-new-buffer " *rustowl-other-buf-test*"))
+        (cursor-calls 0)
+        (seen-cur-buf nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer rust-buf
+            (insert "let x = 1;")
+            (set-buffer-modified-p nil)
+            (rustowl-eglot-mode 1))
+          (set-window-buffer (selected-window) rust-buf)
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'rustowl-eglot-cursor)
+                     (lambda ()
+                       (setq seen-cur-buf (current-buffer))
+                       (cl-incf cursor-calls))))
+            ;; Real timer firing while `(current-buffer)' is `other-buf' (during
+            ;; `accept-process-output'), while `(selected-window)' still shows `rust-buf'.
+            (with-current-buffer rust-buf
+              (rustowl-eglot--schedule-cursor-refresh 0.02 t)
+              (should (timerp rustowl-eglot--cursor-timer)))
+            (with-current-buffer other-buf
+              (should-not (eq (current-buffer) rust-buf))
+              (should (eq (window-buffer (selected-window)) rust-buf))
+              (accept-process-output nil 0.08))
+            (should (= cursor-calls 1))
+            (should (eq seen-cur-buf rust-buf))
+            (with-current-buffer rust-buf
+              (should (null rustowl-eglot--cursor-timer))
+              (should-not rustowl-eglot--progress-refresh-pending))
+
+            ;; When neither `(current-buffer)' nor `(selected-window)' is `rust-buf',
+            ;; timer clears itself without querying and clears stale `analyzing'
+            ;; status when no `$/progress' token is active.
+            (set-window-buffer (selected-window) other-buf)
+            (with-current-buffer rust-buf
+              (setq rustowl-eglot--status "analyzing")
+              (rustowl-eglot--reset-cursor-timer)
+              (should (timerp rustowl-eglot--cursor-timer))
+              (cancel-timer rustowl-eglot--cursor-timer))
+            (with-current-buffer other-buf
+              (rustowl-eglot--cursor-call-in rust-buf))
+            (should (= cursor-calls 1))
+            (with-current-buffer rust-buf
+              (should (null rustowl-eglot--cursor-timer))
+              (should (null rustowl-eglot--status)))
+
+            ;; When `$/progress' IS active on the server, inactive timer expiration
+            ;; preserves `analyzing' until the final `$/progress' end clears it.
+            (puthash fake-server '("tok-active") rustowl-eglot--progress-tokens)
+            (with-current-buffer rust-buf
+              (setq rustowl-eglot--status "analyzing")
+              (rustowl-eglot--reset-cursor-timer)
+              (cancel-timer rustowl-eglot--cursor-timer))
+            (with-current-buffer other-buf
+              (rustowl-eglot--cursor-call-in rust-buf))
+            (should (= cursor-calls 1))
+            (with-current-buffer rust-buf
+              (should (null rustowl-eglot--cursor-timer))
+              (should (equal rustowl-eglot--status "analyzing")))))
+      (when (buffer-live-p orig-win-buf)
+        (set-window-buffer (selected-window) orig-win-buf))
+      (when (buffer-live-p rust-buf)
+        (with-current-buffer rust-buf (rustowl-eglot-mode -1))
+        (kill-buffer rust-buf))
+      (when (buffer-live-p other-buf)
+        (kill-buffer other-buf)))))
+
+(ert-deftest rustowl-eglot-test-progress-end-suppressed-during-pending-analyze ()
+  "Cancellation `$/progress' end while `rustowl/analyze' is pending does not trigger refresh."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (eglot-report-progress nil)
+        (callbacks nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn _method _params &rest args)
+                       (push (list :success (plist-get args :success-fn)
+                                   :error (plist-get args :error-fn)
+                                   :timeout (plist-get args :timeout-fn))
+                             callbacks))))
+            ;; Analysis #1 is active.
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-1"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (should (rustowl-eglot--server-progress-active-p fake-server))
+
+            ;; Rapid save triggers `rustowl/analyze' #2 and arms normal idle timer.
+            (rustowl-eglot--analyze-request)
+            (should (rustowl-eglot--server-analyze-pending-p fake-server))
+            (rustowl-eglot--reset-cursor-timer)
+            (let ((idle-timer rustowl-eglot--cursor-timer))
+              (should (timerp idle-timer))
+              (should-not rustowl-eglot--progress-refresh-pending)
+
+              ;; Cancellation `$/progress' end from analysis #1 arrives during
+              ;; `rustowl/analyze' #2's startup sleep: must NOT schedule a 0.05s
+              ;; refresh or overwrite the existing idle timer.
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "tok-1"
+               :value '(:kind "end"))
+              (should-not (rustowl-eglot--server-progress-active-p fake-server))
+              (should (eq rustowl-eglot--cursor-timer idle-timer))
+              (should-not rustowl-eglot--progress-refresh-pending))
+
+            ;; With no existing timer, cancellation `end' still schedules nothing.
+            (rustowl-eglot--cancel-timer)
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-1b"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-1b"
+             :value '(:kind "end"))
+            (should (null rustowl-eglot--cursor-timer))
+
+            ;; A second overlapping `rustowl/analyze' raises count to 2.
+            (rustowl-eglot--analyze-request)
+            (let ((cb2 (car callbacks))
+                  (cb1 (cadr callbacks)))
+              ;; Finishing #1 leaves #2 pending (count = 1), so `end' is still suppressed.
+              (funcall (plist-get cb1 :success) (make-hash-table))
+              (should (rustowl-eglot--server-analyze-pending-p fake-server))
+              (should (null rustowl-eglot--cursor-timer))
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "tok-2a"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "tok-2a"
+               :value '(:kind "end"))
+              (should (null rustowl-eglot--cursor-timer))
+
+              ;; Timeout decrements count back to 0 cleanly.
+              (funcall (plist-get cb2 :timeout))
+              (should-not (rustowl-eglot--server-analyze-pending-p fake-server)))
+
+            ;; Error callback also decrements count cleanly.
+            (rustowl-eglot--analyze-request)
+            (should (rustowl-eglot--server-analyze-pending-p fake-server))
+            (funcall (plist-get (car callbacks) :error)
+                     '(:code -32603 :message "internal error"))
+            (should-not (rustowl-eglot--server-analyze-pending-p fake-server))
+
+            ;; Synchronous error from `jsonrpc-async-request' does not leak count.
+            (cl-letf (((symbol-function 'jsonrpc-async-request)
+                       (lambda (&rest _args) (error "boom"))))
+              (should-error (rustowl-eglot--analyze-request)))
+            (should-not (rustowl-eglot--server-analyze-pending-p fake-server))
+
+            ;; Once no analyze is pending, normal `$/progress' end refreshes again.
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-final"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-final"
+             :value '(:kind "end"))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (should rustowl-eglot--progress-refresh-pending)
+            (rustowl-eglot--cancel-timer)
+
+            ;; Short cursor timer firing while `rustowl/analyze' is pending
+            ;; skips querying during the startup sleep and recovers once
+            ;; `rustowl/analyze' returns (both on success and v0.3.x -32601).
+            (let ((cursor-calls 0)
+                  (rust-buf (current-buffer)))
+              (cl-letf (((symbol-function 'rustowl-eglot-cursor)
+                         (lambda () (cl-incf cursor-calls))))
+                (rustowl-eglot--analyze-request)
+                (rustowl-eglot--cursor-call-in rust-buf)
+                (should (= cursor-calls 0))
+                (should (null rustowl-eglot--cursor-timer))
+                (funcall (plist-get (car callbacks) :success) (make-hash-table))
+                (should (timerp rustowl-eglot--cursor-timer))
+                (rustowl-eglot--cancel-timer)
+
+                (rustowl-eglot--analyze-request)
+                (rustowl-eglot--cursor-call-in rust-buf)
+                (should (= cursor-calls 0))
+                (funcall (plist-get (car callbacks) :error)
+                         '(:code -32601 :message "Method not found"))
+                (should (timerp rustowl-eglot--cursor-timer))
+                (rustowl-eglot--cancel-timer))))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-progress-begin-cancels-queued-end-refresh ()
+  "New RustOwl `$/progress' begin cancels queued post-`end' refresh timers."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (eglot-report-progress nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server)))
+            ;; Back-to-back `end' -> `begin': queued 0.05s refresh timer is cancelled.
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-old"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "tok-old"
+             :value '(:kind "end"))
+            (let ((queued-timer rustowl-eglot--cursor-timer))
+              (should (timerp queued-timer))
+              (should rustowl-eglot--progress-refresh-pending)
+
+              ;; Non-RustOwl `$/progress' begin must NOT cancel the queued refresh.
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "rustAnalyzer/Indexing"
+               :value '(:kind "begin" :title "Indexing"))
+              (should (eq rustowl-eglot--cursor-timer queued-timer))
+              (should rustowl-eglot--progress-refresh-pending)
+
+              ;; RustOwl `$/progress' begin cancels the queued post-`end' timer.
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "tok-new"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (should (null rustowl-eglot--cursor-timer))
+              (should-not rustowl-eglot--progress-refresh-pending)
+              (should-not (memq queued-timer timer-list)))
+
+            ;; Normal idle timer (not a post-`end' refresh) is NOT cancelled by `begin'.
+            (rustowl-eglot--reset-cursor-timer)
+            (let ((idle-timer rustowl-eglot--cursor-timer))
+              (should (timerp idle-timer))
+              (should-not rustowl-eglot--progress-refresh-pending)
+              (eglot-handle-notification
+               fake-server '$/progress
+               :token "tok-other"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (should (eq rustowl-eglot--cursor-timer idle-timer))
+              (should-not rustowl-eglot--progress-refresh-pending)))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-multi-target-progress-refreshes-per-token ()
+  "Ending one target token refreshes immediately while keeping analyzing status until last ends."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (eglot-report-progress nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server)))
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "uuid-target-a"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "uuid-target-b"
+             :value '(:kind "begin" :title "RustOwl" :percentage 0))
+            (should (equal rustowl-eglot--status "analyzing"))
+
+            ;; First target finishes while second is still running:
+            ;; keep `analyzing' status, but STILL schedule immediate refresh.
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "uuid-target-a"
+             :value '(:kind "end"))
+            (should (rustowl-eglot--server-progress-active-p fake-server))
+            (should (equal rustowl-eglot--status "analyzing"))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (should rustowl-eglot--progress-refresh-pending)
+            (rustowl-eglot--cancel-timer)
+
+            ;; Last target finishes: clear `analyzing' status and schedule refresh.
+            (eglot-handle-notification
+             fake-server '$/progress
+             :token "uuid-target-b"
+             :value '(:kind "end"))
+            (should-not (rustowl-eglot--server-progress-active-p fake-server))
+            (should (null rustowl-eglot--status))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (should rustowl-eglot--progress-refresh-pending))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-analyze-success-guards-modified-and-disabled ()
+  "`rustowl/analyze' `:success-fn' does not set `analyzing' on modified, disabled, or killed buffers."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (captured-cb nil))
+    (cl-letf (((symbol-function 'rustowl-eglot--server)
+               (lambda () fake-server))
+              ((symbol-function 'jsonrpc-async-request)
+               (lambda (_conn _method _params &rest args)
+                 (setq captured-cb (plist-get args :success-fn)))))
+      ;; Case 1: buffer edited before `rustowl/analyze' replies.
+      (with-temp-buffer
+        (insert "let x = 1;")
+        (set-buffer-modified-p nil)
+        (rustowl-eglot-mode 1)
+        (rustowl-eglot--cancel-timer)
+        (unwind-protect
+            (progn
+              (rustowl-eglot--analyze-request)
+              (insert " ")
+              (should (buffer-modified-p))
+              (funcall captured-cb (make-hash-table))
+              (should (null rustowl-eglot--status))
+              (should (null rustowl-eglot--cursor-timer))
+              (should-not (rustowl-eglot--server-analyze-pending-p fake-server)))
+          (rustowl-eglot-mode -1)))
+
+      ;; Case 2: minor mode disabled before `rustowl/analyze' replies.
+      (with-temp-buffer
+        (insert "let x = 1;")
+        (set-buffer-modified-p nil)
+        (rustowl-eglot-mode 1)
+        (rustowl-eglot--cancel-timer)
+        (rustowl-eglot--analyze-request)
+        (rustowl-eglot-mode -1)
+        (funcall captured-cb (make-hash-table))
+        (should (null rustowl-eglot--status))
+        (should (null rustowl-eglot--cursor-timer))
+        (should-not (rustowl-eglot--server-analyze-pending-p fake-server)))
+
+      ;; Case 3: buffer killed before `rustowl/analyze' replies.
+      (let ((tmp-buf (generate-new-buffer " *rustowl-killed-analyze*")))
+        (with-current-buffer tmp-buf
+          (insert "let x = 1;")
+          (set-buffer-modified-p nil)
+          (rustowl-eglot-mode 1)
+          (rustowl-eglot--analyze-request))
+        (kill-buffer tmp-buf)
+        (funcall captured-cb (make-hash-table))
+        (should-not (rustowl-eglot--server-analyze-pending-p fake-server)))
+
+      ;; Case 4: user saves and switches to another buffer before `rustowl/analyze'
+      ;; replies, with no active `$/progress' (e.g. `eglot-report-progress' nil
+      ;; or cancelled by another file's `didChange'): inactive buffer must not
+      ;; stay stuck on `analyzing'.
+      (let ((orig-win-buf (window-buffer (selected-window)))
+            (buf-a (generate-new-buffer " *rustowl-switch-a*"))
+            (buf-b (generate-new-buffer " *rustowl-switch-b*")))
+        (unwind-protect
+            (progn
+              (with-current-buffer buf-a
+                (insert "let x = 1;")
+                (set-buffer-modified-p nil)
+                (rustowl-eglot-mode 1)
+                (rustowl-eglot--cancel-timer))
+              (set-window-buffer (selected-window) buf-a)
+              (with-current-buffer buf-a
+                (rustowl-eglot--analyze-request))
+              (set-window-buffer (selected-window) buf-b)
+              (with-current-buffer buf-b
+                (funcall captured-cb (make-hash-table)))
+              (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))
+              (should (null (buffer-local-value 'rustowl-eglot--cursor-timer buf-a))))
+          (when (buffer-live-p orig-win-buf)
+            (set-window-buffer (selected-window) orig-win-buf))
+          (when (buffer-live-p buf-a)
+            (with-current-buffer buf-a (rustowl-eglot-mode -1))
+            (kill-buffer buf-a))
+          (when (buffer-live-p buf-b)
+            (kill-buffer buf-b))))
+
+      ;; Case 5: `rustowl-eglot-enable-cursor' nil with no active `$/progress'
+      ;; does not leave buffer stuck on `analyzing'.
+      (with-temp-buffer
+        (insert "let x = 1;")
+        (set-buffer-modified-p nil)
+        (setq-local rustowl-eglot-enable-cursor nil)
+        (rustowl-eglot-mode 1)
+        (unwind-protect
+            (progn
+              (rustowl-eglot--analyze-request)
+              (funcall captured-cb (make-hash-table))
+              (should (null rustowl-eglot--status))
+              (should (null rustowl-eglot--cursor-timer)))
+          (rustowl-eglot-mode -1)))
+
+      ;; Case 6: buffer reconnected to a different server before `rustowl/analyze' replies.
+      (let ((cur-srv fake-server)
+            (other-srv (list 'rustowl-srv-2)))
+        (cl-letf (((symbol-function 'rustowl-eglot--server)
+                   (lambda () cur-srv)))
+          (with-temp-buffer
+            (insert "let x = 1;")
+            (set-buffer-modified-p nil)
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer)
+            (unwind-protect
+                (progn
+                  (rustowl-eglot--analyze-request)
+                  (setq cur-srv other-srv)
+                  (funcall captured-cb (make-hash-table))
+                  (should (null rustowl-eglot--status))
+                  (should (null rustowl-eglot--cursor-timer))
+                  (should-not (rustowl-eglot--server-analyze-pending-p fake-server)))
+              (rustowl-eglot-mode -1))))))))
+
+(ert-deftest rustowl-eglot-test-late-cursor-analyzing-on-inactive-buffer ()
+  "Late `analyzing' cursor reply on inactive or reconnected buffer does not stick status."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (server-1 (list 'rustowl-srv-1))
+        (server-2 (list 'rustowl-srv-2))
+        (eglot-report-progress nil)
+        (orig-win-buf (window-buffer (selected-window)))
+        (buf-a (generate-new-buffer " *rustowl-late-a*"))
+        (buf-b (generate-new-buffer " *rustowl-late-b*"))
+        (cur-srv nil)
+        (cursor-cb nil))
+    (setq cur-srv server-1)
+    (unwind-protect
+        (progn
+          (with-current-buffer buf-a
+            (insert "let x = 1;")
+            (set-buffer-modified-p nil)
+            (goto-char (+ (point-min) 4))
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer))
+          (set-window-buffer (selected-window) buf-a)
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () cur-srv))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn _method _params &rest args)
+                       (setq cursor-cb (plist-get args :success-fn)))))
+            ;; Request sent while `buf-a' is active and progress is running.
+            (with-current-buffer buf-a
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t1"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0))
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///a.rs"))))
+
+            ;; Switch to `buf-b'; progress ends and clears `buf-a' status.
+            (set-window-buffer (selected-window) buf-b)
+            (with-current-buffer buf-b
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t1"
+               :value '(:kind "end"))
+              (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))
+              ;; Late `analyzing' cursor reply for inactive `buf-a' arrives after end:
+              ;; must NOT revert `buf-a' back to `analyzing' (no retry will clear it).
+              (funcall cursor-cb
+                       (list :is_analyzed :json-false
+                             :status "analyzing"
+                             :decorations [])))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))
+            (should (null (buffer-local-value 'rustowl-eglot--cursor-timer buf-a)))
+
+            ;; Same for multi-target reply carrying valid decorations + `analyzing'
+            ;; after progress already ended: overlays still apply, status stays cleared.
+            (set-window-buffer (selected-window) buf-a)
+            (with-current-buffer buf-a
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///a.rs"))))
+            (set-window-buffer (selected-window) buf-b)
+            (with-current-buffer buf-b
+              (funcall cursor-cb
+                       (list :is_analyzed t
+                             :status "analyzing"
+                             :decorations
+                             (vector (rustowl-eglot-test--make-deco
+                                      "definitely_live" nil "x lives" 0 4 0 5)))))
+            (should (= (length (buffer-local-value 'rustowl-eglot--overlays buf-a)) 1))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))
+
+            ;; Stale reply from a disconnected/replaced server is ignored entirely.
+            (set-window-buffer (selected-window) buf-a)
+            (with-current-buffer buf-a
+              (rustowl-eglot-clear-overlays)
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+              (setq cur-srv server-2)
+              (funcall cursor-cb
+                       (list :is_analyzed t
+                             :status "finished"
+                             :decorations
+                             (vector (rustowl-eglot-test--make-deco
+                                      "definitely_live" nil "stale" 0 4 0 5))))
+              (should (null rustowl-eglot--overlays))
+              (should (null rustowl-eglot--status)))))
+      (when (buffer-live-p orig-win-buf)
+        (set-window-buffer (selected-window) orig-win-buf))
+      (when (buffer-live-p buf-a)
+        (with-current-buffer buf-a (rustowl-eglot-mode -1))
+        (kill-buffer buf-a))
+      (when (buffer-live-p buf-b)
+        (kill-buffer buf-b)))))
+
+(ert-deftest rustowl-eglot-test-progress-syncs-and-clears-status-across-buffers ()
+  "Sync `analyzing' on `$/progress' begin and clear across all buffers on last `end'."
+  (let ((rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (server-1 (list 'rustowl-srv-1))
+        (server-2 (list 'rustowl-srv-2))
+        (eglot-report-progress nil)
+        (buf-a (generate-new-buffer " *rustowl-sync-a*"))
+        (buf-b (generate-new-buffer " *rustowl-sync-b*"))
+        (buf-c (generate-new-buffer " *rustowl-sync-c*"))
+        (buf-d (generate-new-buffer " *rustowl-sync-d*"))
+        (buf-e (generate-new-buffer " *rustowl-sync-e*"))
+        (buf-f (generate-new-buffer " *rustowl-sync-f*"))
+        (buf-err (generate-new-buffer " *rustowl-sync-err*")))
+    (unwind-protect
+        (let ((srv-map (list (cons buf-a server-1)
+                             (cons buf-b server-1)
+                             (cons buf-c server-1)
+                             (cons buf-d server-1)
+                             (cons buf-e server-2)
+                             (cons buf-f server-1)
+                             (cons buf-err server-1))))
+          ;; Configure each buffer's state.
+          (dolist (b (list buf-a buf-b buf-c buf-d buf-e buf-f buf-err))
+            (with-current-buffer b
+              (insert "let x = 1;")
+              (set-buffer-modified-p nil)))
+          (with-current-buffer buf-a
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer))
+          (with-current-buffer buf-b
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer))
+          (with-current-buffer buf-c
+            (setq-local rustowl-eglot-enable-cursor nil)
+            (rustowl-eglot-mode 1))
+          (with-current-buffer buf-d
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer)
+            (set-buffer-modified-p t))
+          (with-current-buffer buf-e
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer)
+            (setq rustowl-eglot--status "analyzing"))
+          ;; buf-f keeps `rustowl-eglot-mode' disabled.
+          (with-current-buffer buf-err
+            (rustowl-eglot-mode 1)
+            (rustowl-eglot--cancel-timer))
+
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () (cdr (assq (current-buffer) srv-map)))))
+            ;; Begin on server-1: unmodified enabled buffers on server-1 get `analyzing';
+            ;; modified, disabled, and other-server buffers are untouched.
+            (with-current-buffer buf-a
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t1"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0)))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-a) "analyzing"))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-b) "analyzing"))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-c) "analyzing"))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-d)))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-e) "analyzing"))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-f)))
+
+            ;; Simulate `buf-err' receiving an explicit `error' status before last end:
+            ;; last end must only clear `analyzing', not clobber `error'.
+            (with-current-buffer buf-err
+              (setq rustowl-eglot--status "error"))
+
+            ;; Also test cross-buffer post-end cancellation: queue a post-end refresh
+            ;; on `buf-a', then switch to `buf-b' before a new `begin' arrives.
+            (with-current-buffer buf-a
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t1"
+               :value '(:kind "end")))
+            ;; Last token ended: `buf-a', inactive `buf-b', and cursor-disabled `buf-c'
+            ;; all cleared `analyzing'; `buf-e' (other server) and `buf-err' preserved.
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-b)))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-c)))
+            (should (null (buffer-local-value 'rustowl-eglot--cursor-timer buf-c)))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-e) "analyzing"))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-err) "error"))
+            (should (timerp (buffer-local-value 'rustowl-eglot--cursor-timer buf-a)))
+            (should (buffer-local-value 'rustowl-eglot--progress-refresh-pending buf-a))
+
+            ;; New `begin' arriving while in `buf-b' still cancels `buf-a''s queued refresh.
+            (with-current-buffer buf-b
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t2"
+               :value '(:kind "begin" :title "RustOwl" :percentage 0)))
+            (should (null (buffer-local-value 'rustowl-eglot--cursor-timer buf-a)))
+            (should-not (buffer-local-value 'rustowl-eglot--progress-refresh-pending buf-a))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-a) "analyzing"))
+            (should (equal (buffer-local-value 'rustowl-eglot--status buf-b) "analyzing"))
+
+            ;; Editing `buf-b' cancels workspace analysis -> `t2' ends -> inactive `buf-a'
+            ;; also clears `analyzing', and modified `buf-b' schedules no cursor timer.
+            (with-current-buffer buf-b
+              (insert " ")
+              (should (null rustowl-eglot--status))
+              (eglot-handle-notification
+               server-1 '$/progress
+               :token "t2"
+               :value '(:kind "end"))
+              (should (null rustowl-eglot--cursor-timer)))
+            (should (null (buffer-local-value 'rustowl-eglot--status buf-a)))))
+      (dolist (b (list buf-a buf-b buf-c buf-d buf-e buf-f buf-err))
+        (when (buffer-live-p b)
+          (with-current-buffer b (rustowl-eglot-mode -1))
+          (kill-buffer b))))))
+
 (ert-deftest rustowl-eglot-test-eldoc-function ()
   "Verify `rustowl-eglot-eldoc-function' reports overlay hover text at point."
   (with-temp-buffer
