@@ -390,6 +390,13 @@ is available or if the server rejects the method."
      ((gethash server rustowl-eglot--unsupported-cursor-servers)
       (when interactive-p
         (message "Current Eglot server does not support `rustowl/cursor'")))
+     ((buffer-modified-p)
+      ;; RustOwl computes `rustowl/cursor' spans against the file on disk, so
+      ;; querying an unsaved buffer would yield misaligned ranges (if Eglot's
+      ;; deferred `didChange' has not landed yet) or a spurious `error' status.
+      (rustowl-eglot-clear-overlays)
+      (when interactive-p
+        (message "Buffer has unsaved changes; save to update RustOwl overlays")))
      (t
       (let* ((buf (current-buffer))
              (req-id (cl-incf rustowl-eglot--request-id))
@@ -409,6 +416,7 @@ is available or if the server rejects the method."
                  (when (and (= req-id rustowl-eglot--request-id)
                             (= pt (point))
                             (= tick (buffer-chars-modified-tick))
+                            (not (buffer-modified-p))
                             (or rustowl-eglot-mode interactive-p))
                    (rustowl-eglot--apply-response response)
                    (rustowl-eglot--maybe-retry-cursor
@@ -530,7 +538,10 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
     (let ((active (eq buffer (current-buffer))))
       (with-current-buffer buffer
         (setq rustowl-eglot--cursor-timer nil)
-        (when (and active rustowl-eglot-mode rustowl-eglot-enable-cursor)
+        (when (and active
+                   rustowl-eglot-mode
+                   rustowl-eglot-enable-cursor
+                   (not (buffer-modified-p)))
           (rustowl-eglot-cursor))))))
 
 (defun rustowl-eglot--schedule-cursor-refresh (delay)
@@ -541,7 +552,9 @@ callbacks may fire while Emacs is already idle."
   (cl-incf rustowl-eglot--request-id)
   (setq rustowl-eglot--last-point (point)
         rustowl-eglot--last-tick (buffer-chars-modified-tick))
-  (when (and rustowl-eglot-mode rustowl-eglot-enable-cursor)
+  (when (and rustowl-eglot-mode
+             rustowl-eglot-enable-cursor
+             (not (buffer-modified-p)))
     (setq rustowl-eglot--cursor-timer
           (run-with-timer
            delay
@@ -619,13 +632,25 @@ TOKEN and VALUE are the standard LSP `$/progress' fields."
   (setq rustowl-eglot--retry-count 0
         rustowl-eglot--last-point (point)
         rustowl-eglot--last-tick (buffer-chars-modified-tick))
-  (when (and rustowl-eglot-mode rustowl-eglot-enable-cursor)
+  (when (and rustowl-eglot-mode
+             rustowl-eglot-enable-cursor
+             (not (buffer-modified-p)))
     (setq rustowl-eglot--cursor-timer
           (run-with-idle-timer
            rustowl-eglot-cursor-timeout
            nil
            #'rustowl-eglot--cursor-call-in
            (current-buffer)))))
+
+(defun rustowl-eglot--after-change (_beg _end _len)
+  "Clear stale RustOwl overlays and timers when the buffer is edited."
+  (when (or rustowl-eglot--overlays rustowl-eglot--cursor-timer)
+    (rustowl-eglot--cancel-timer)
+    (cl-incf rustowl-eglot--request-id)
+    (rustowl-eglot-clear-overlays))
+  (when (equal rustowl-eglot--status "analyzing")
+    (setq rustowl-eglot--status nil)
+    (force-mode-line-update)))
 
 (defun rustowl-eglot--after-save ()
   "Trigger analysis and re-arm cursor overlays after saving a Rust buffer."
@@ -644,7 +669,8 @@ TOKEN and VALUE are the standard LSP `$/progress' fields."
           (tick (buffer-chars-modified-tick)))
       (when (or (not (eql pt rustowl-eglot--last-point))
                 (not (eql tick rustowl-eglot--last-tick))
-                (and (null rustowl-eglot--overlays)
+                (and (not (buffer-modified-p))
+                     (null rustowl-eglot--overlays)
                      (null rustowl-eglot--cursor-timer)))
         (rustowl-eglot--reset-cursor-timer)))))
 
@@ -704,6 +730,7 @@ TOKEN and VALUE are the standard LSP `$/progress' fields."
         (when rustowl-eglot-eldoc
           (add-hook 'eldoc-documentation-functions
                     #'rustowl-eglot-eldoc-function nil t))
+        (add-hook 'after-change-functions #'rustowl-eglot--after-change nil t)
         (add-hook 'kill-buffer-hook #'rustowl-eglot--cleanup nil t)
         (add-hook 'change-major-mode-hook #'rustowl-eglot--cleanup nil t)
         (when rustowl-eglot-enable-cursor
@@ -712,6 +739,7 @@ TOKEN and VALUE are the standard LSP `$/progress' fields."
     (remove-hook 'after-save-hook #'rustowl-eglot--after-save t)
     (remove-hook 'eldoc-documentation-functions
                  #'rustowl-eglot-eldoc-function t)
+    (remove-hook 'after-change-functions #'rustowl-eglot--after-change t)
     (remove-hook 'kill-buffer-hook #'rustowl-eglot--cleanup t)
     (remove-hook 'change-major-mode-hook #'rustowl-eglot--cleanup t)
     (rustowl-eglot--cleanup)))

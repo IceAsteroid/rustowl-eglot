@@ -282,13 +282,21 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                     (call-interactively #'eglot)
                     (should (eglot-managed-p))
                     (rustowl-eglot-mode 1)
-                    ;; Position cursor on `x' (col 16) and edit later on the same line
-                    ;; leaving point on `x'.
+                    ;; Position cursor on `x' (col 16), get initial overlay,
+                    ;; then edit without saving: overlays must clear and stay
+                    ;; cleared until save (no misaligned on-disk ranges).
                     (goto-char (+ (point-min) 16))
+                    (rustowl-eglot-cursor)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda () (= (length rustowl-eglot--overlays) 1))
+                             5.0))
                     (save-excursion
                       (goto-char (+ (point-min) 20))
                       (delete-char 1)
                       (insert "2"))
+                    (should (buffer-modified-p))
+                    (should (null rustowl-eglot--overlays))
+                    (should (null rustowl-eglot--cursor-timer))
                     (should (= (point) (+ (point-min) 16)))
 
                     ;; Save without moving cursor or switching buffers.

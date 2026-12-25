@@ -122,6 +122,7 @@
   "Async responses arriving after cursor movement must be ignored."
   (with-temp-buffer
     (insert "let x = 1;\nlet y = 2;\n")
+    (set-buffer-modified-p nil)
     (goto-char (point-min))
     (let ((rustowl-eglot-mode t)
           (captured-cb nil)
@@ -154,6 +155,7 @@
         (calls 0))
     (with-temp-buffer
       (insert "fn main() {}")
+      (set-buffer-modified-p nil)
       (cl-letf (((symbol-function 'rustowl-eglot--server)
                  (lambda () fake-server))
                 ((symbol-function 'jsonrpc-async-request)
@@ -201,9 +203,11 @@
   "Enabling/disabling `rustowl-eglot-mode' manages buffer-local hooks cleanly."
   (with-temp-buffer
     (insert "fn main() {}")
+    (set-buffer-modified-p nil)
     (rustowl-eglot-mode 1)
     (should (memq #'rustowl-eglot--post-command post-command-hook))
     (should (memq #'rustowl-eglot--after-save after-save-hook))
+    (should (memq #'rustowl-eglot--after-change after-change-functions))
     (should (timerp rustowl-eglot--cursor-timer))
     ;; Verify save hook depth places analyze/refresh AFTER default depth-0 eglot didSave
     (add-hook 'after-save-hook #'ignore nil t)
@@ -215,6 +219,7 @@
     (rustowl-eglot-mode -1)
     (should-not (memq #'rustowl-eglot--post-command post-command-hook))
     (should-not (memq #'rustowl-eglot--after-save after-save-hook))
+    (should-not (memq #'rustowl-eglot--after-change after-change-functions))
     (should (null rustowl-eglot--cursor-timer))
     (should (null rustowl-eglot--overlays))))
 
@@ -224,6 +229,7 @@
     (let ((rust-buf (current-buffer))
           (cursor-calls 0))
       (insert "let x = 1;")
+      (set-buffer-modified-p nil)
       (rustowl-eglot-mode 1)
       (unwind-protect
           (cl-letf (((symbol-function 'rustowl-eglot-cursor)
@@ -250,6 +256,7 @@
   "Saving clears stale overlays and re-arms the cursor timer at same point."
   (with-temp-buffer
     (insert "let x = 1;")
+    (set-buffer-modified-p nil)
     (goto-char (+ (point-min) 4))
     (rustowl-eglot-mode 1)
     (unwind-protect
@@ -455,11 +462,77 @@
             (rustowl-eglot--cancel-timer)
 
             (set-buffer-modified-p t)
+            (should-not (rustowl-eglot--response-analyzing-p
+                         (list :is_analyzed :json-false :decorations []))))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-unsaved-edits-suppress-overlays ()
+  "Editing a buffer clears overlays immediately and skips cursor queries until saved."
+  (with-temp-buffer
+    (let ((fake-server (list 'rustowl-srv))
+          (rpc-calls 0)
+          (captured-cb nil))
+      (insert "let foo = 1;\n")
+      (set-buffer-modified-p nil)
+      (goto-char (+ (point-min) 4))
+      (rustowl-eglot-mode 1)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn _method _params &rest args)
+                       (cl-incf rpc-calls)
+                       (setq captured-cb (plist-get args :success-fn)))))
+            ;; Render an overlay and simulate an in-flight cursor request before editing.
+            (rustowl-eglot--cancel-timer)
+            (rustowl-eglot--make-overlay 5 8 'rustowl-eglot-lifetime-face "foo lives")
+            (setq rustowl-eglot--status "analyzing")
             (rustowl-eglot--send-cursor
              '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (should (= rpc-calls 1))
+            (should (functionp captured-cb))
+
+            ;; Insert spaces before `foo' without saving: `after-change-functions'
+            ;; must clear overlays/timer/analyzing status immediately.
+            (insert "  ")
+            (should (buffer-modified-p))
+            (should (null rustowl-eglot--overlays))
+            (should (null rustowl-eglot--cursor-timer))
+            (should (null rustowl-eglot--status))
+
+            ;; A late in-flight response arriving after the edit must be ignored.
             (funcall captured-cb
-                     (list :is_analyzed :json-false :decorations []))
-            (should (null rustowl-eglot--cursor-timer)))
+                     (list :is_analyzed t
+                           :status "finished"
+                           :decorations
+                           (vector (rustowl-eglot-test--make-deco
+                                    "definitely_live" nil "foo lives" 0 4 0 7))))
+            (should (null rustowl-eglot--overlays))
+
+            ;; `post-command-hook', timer firing, and direct cursor requests must
+            ;; not arm timers or query the server while the buffer is modified.
+            (let ((this-command 'self-insert-command))
+              (rustowl-eglot--post-command))
+            (should (null rustowl-eglot--cursor-timer))
+            (rustowl-eglot--cursor-call-in (current-buffer))
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 6) :document (:uri "file:///a.rs")))
+            (should (= rpc-calls 1))
+            (should (null rustowl-eglot--overlays))
+
+            ;; Insert a character inside `foo' as well: still no timer or overlays.
+            (forward-char 1)
+            (insert "x")
+            (let ((this-command 'self-insert-command))
+              (rustowl-eglot--post-command))
+            (should (null rustowl-eglot--cursor-timer))
+            (should (null rustowl-eglot--overlays))
+
+            ;; Once saved / marked unmodified, `post-command-hook' re-arms the timer.
+            (set-buffer-modified-p nil)
+            (let ((this-command 'undo))
+              (rustowl-eglot--post-command))
+            (should (timerp rustowl-eglot--cursor-timer)))
         (rustowl-eglot-mode -1)))))
 
 (ert-deftest rustowl-eglot-test-eldoc-function ()
