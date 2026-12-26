@@ -132,11 +132,21 @@ def send_msg(msg):
         )
         sys.stdout.buffer.flush()
 
-state = {'status': 'finished', 'analyzed': True, 'gen': 0, 'token': 0, 'wdp': False}
+state = {
+    'status': 'finished',
+    'analyzed': True,
+    'gen': 0,
+    'token': 0,
+    'wdp': False,
+    'analyzing_queries': 0,
+}
 state_lock = threading.Lock()
 
 def finish_analysis(gen, token, use_wdp):
-    time.sleep(0.35)
+    # Without `$/progress', sleep longer than `rustowl-eglot--retry-interval'
+    # (0.5s) so the real wall-clock post-analyze timer fires while analyzing
+    # and exercises the retry loop end-to-end.
+    time.sleep(0.35 if use_wdp else 0.75)
     with state_lock:
         if state['gen'] != gen:
             return
@@ -200,6 +210,9 @@ while True:
             analyzed = state['analyzed']
             status = state['status']
             gen = state['gen']
+            if status == 'analyzing':
+                state['analyzing_queries'] += 1
+            an_q = state['analyzing_queries']
         decos = []
         if analyzed:
             decos = [{
@@ -208,7 +221,7 @@ while True:
                     'start': {'line': 0, 'character': 16},
                     'end': {'line': 0, 'character': 17},
                 },
-                'hover_text': f'x lives (gen {gen})',
+                'hover_text': f'x lives (gen {gen}, analyzing {an_q})',
                 'overlapped': False,
             }]
         elif status == 'finished':
@@ -300,22 +313,24 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                     (should (= (point) (+ (point-min) 16)))
 
                     ;; Save without moving cursor or switching buffers.
-                    ;; The mock server takes 0.35s to analyze (> 0.1s cursor timeout);
-                    ;; overlays must appear automatically once analysis finishes.
+                    ;; `--after-save' dispatches `rustowl/analyze' without arming
+                    ;; a doomed idle timer; overlays must appear automatically
+                    ;; via `$/progress' end or the wall-clock fallback + retry.
                     (save-buffer)
+                    (let ((this-command 'save-buffer))
+                      (run-hooks 'post-command-hook))
                     (should (null rustowl-eglot--overlays))
+                    (should (null rustowl-eglot--cursor-timer))
                     (unless report-progress
-                      ;; Wait until `rustowl/analyze' has put the server into
-                      ;; `analyzing' state, then simulate the one-shot idle timer
-                      ;; firing during analysis (batch Emacs does not run idle
-                      ;; timers inside `accept-process-output').
+                      ;; Wait until `rustowl/analyze' sets `analyzing' and arms
+                      ;; the real wall-clock post-analyze fallback timer.
                       (should (rustowl-eglot-e2e--wait-for
                                (lambda ()
-                                 (equal rustowl-eglot--status "analyzing"))
-                               2.0))
-                      (when (timerp rustowl-eglot--cursor-timer)
-                        (cancel-timer rustowl-eglot--cursor-timer))
-                      (rustowl-eglot--cursor-call-in buf))
+                                 (and (equal rustowl-eglot--status "analyzing")
+                                      (timerp rustowl-eglot--cursor-timer)
+                                      (memq rustowl-eglot--cursor-timer
+                                            timer-list)))
+                               2.0)))
                     (should (rustowl-eglot-e2e--wait-for
                              (lambda ()
                                (and (buffer-live-p buf)
@@ -324,9 +339,13 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                                            (equal rustowl-eglot--status "finished")))))
                              5.0))
                     (should (= (point) (+ (point-min) 16)))
-                    (let ((ov (car rustowl-eglot--overlays)))
+                    (let* ((ov (car rustowl-eglot--overlays))
+                           (hover (overlay-get ov 'help-echo)))
                       (should (eq (overlay-get ov 'face) 'rustowl-eglot-lifetime-face))
-                      (should (string-prefix-p "x lives" (overlay-get ov 'help-echo))))
+                      (should (string-prefix-p "x lives" hover))
+                      (if report-progress
+                          (should (string-match-p "analyzing 0" hover))
+                        (should (string-match-p "analyzing [1-9]" hover))))
 
                     (rustowl-eglot-mode -1)))
               (when (buffer-live-p orig-win-buf)
@@ -673,7 +692,9 @@ def run_analyze(req_id):
             'value': {'kind': 'begin', 'title': 'RustOwl', 'percentage': 0},
         },
     })
-    time.sleep(0.30)
+    # Sleep longer than `(max rustowl-eglot-cursor-timeout rustowl-eglot--retry-interval)'
+    # (0.5s) so an uncancelled post-analyze fallback timer would fire mid-analysis.
+    time.sleep(0.65)
     should_end = False
     with state_lock:
         if state['active_token'] == tok:
@@ -791,7 +812,7 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                 (eglot-sync-connect t)
                 (eglot-autoshutdown t)
                 (eglot-report-progress t)
-                (rustowl-eglot-cursor-timeout 1.0)
+                (rustowl-eglot-cursor-timeout 0.1)
                 (orig-win-buf (window-buffer (selected-window)))
                 (buf nil))
             (unwind-protect
@@ -804,6 +825,10 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                     (should (eglot-managed-p))
                     (rustowl-eglot-mode 1)
                     (goto-char (+ (point-min) 16))
+                    ;; Cancel the initial idle timer so `rustowl/analyze' replying
+                    ;; `{}' before `$/progress' `begin' arms the 0.5s post-analyze
+                    ;; fallback timer, which `begin' must cancel.
+                    (rustowl-eglot--cancel-timer)
                     (rustowl-eglot-analyze))
                   (should (rustowl-eglot-e2e--wait-for
                            (lambda ()
@@ -811,6 +836,8 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                                (rustowl-eglot--server-progress-active-p
                                 (rustowl-eglot--server))))
                            5.0))
+                  (with-current-buffer buf
+                    (should (null rustowl-eglot--cursor-timer)))
                   ;; Edit and save while analysis #1 is active -> Mode 2b
                   ;; `end(tok-0)' arrives ~10ms before `begin(tok-1)' after
                   ;; `rustowl/analyze' #2 has already replied `{}`.
@@ -819,7 +846,9 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                       (goto-char (+ (point-min) 20))
                       (delete-char 1)
                       (insert "2"))
-                    (save-buffer))
+                    (save-buffer)
+                    (let ((this-command 'save-buffer))
+                      (run-hooks 'post-command-hook)))
                   (should (rustowl-eglot-e2e--wait-for
                            (lambda ()
                              (with-current-buffer buf
