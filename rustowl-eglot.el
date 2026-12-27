@@ -214,6 +214,10 @@ work-done progress.")
   (make-hash-table :test #'eq :weakness 'key)
   "Eglot servers mapped to counts of in-flight `rustowl/analyze' requests.")
 
+(defvar rustowl-eglot--dirty-servers
+  (make-hash-table :test #'eq :weakness 'key)
+  "Eglot servers whose RustOwl cache may have been invalidated by edits.")
+
 (defvar-local rustowl-eglot--overlays nil
   "List of currently active RustOwl overlays in this buffer.")
 
@@ -390,6 +394,30 @@ the overlay."
 
 ;;; LSP requests
 
+(defun rustowl-eglot--maybe-recover-after-error (server response)
+  "Trigger a one-shot recovery `rustowl/analyze' on SERVER after cache wipe.
+When `rustowl-eglot-mode' and `rustowl-eglot-analyze-on-save' are
+enabled, SERVER is marked dirty from prior edits, RESPONSE reports
+`\"error\"', and no live `rustowl-eglot-mode' buffer on SERVER is
+currently modified, clear SERVER's dirty flag and dispatch
+`rustowl/analyze'.  Return non-nil when recovery was dispatched."
+  (when (and rustowl-eglot-mode
+             rustowl-eglot-analyze-on-save
+             (gethash server rustowl-eglot--dirty-servers)
+             (listp response)
+             (equal (plist-get response :status) "error")
+             (not (rustowl-eglot--server-any-buffer-modified-p server)))
+    (remhash server rustowl-eglot--dirty-servers)
+    (unless (gethash server rustowl-eglot--unsupported-analyze-servers)
+      (rustowl-eglot--cancel-timer)
+      (cl-incf rustowl-eglot--request-id)
+      (rustowl-eglot-clear-overlays)
+      (setq rustowl-eglot--retry-count 0)
+      (when (member rustowl-eglot--status '("analyzing" "error"))
+        (setq rustowl-eglot--status nil)
+        (force-mode-line-update))
+      (rustowl-eglot--analyze-request))))
+
 (defun rustowl-eglot--send-cursor (params &optional interactive-p)
   "Send a `rustowl/cursor' request with PARAMS for the current buffer.
 When INTERACTIVE-P is non-nil, report informative messages if no server
@@ -424,6 +452,7 @@ is available or if the server rejects the method."
          server
          :rustowl/cursor
          params
+         :deferred :rustowl/cursor
          :success-fn
          (lambda (response)
            (when (buffer-live-p buf)
@@ -435,40 +464,42 @@ is available or if the server rejects the method."
                             (not (buffer-modified-p))
                             (eq (rustowl-eglot--server) server)
                             (or rustowl-eglot-mode interactive-p))
-                   (rustowl-eglot--apply-response response)
-                   ;; Self-heal orphaned `$/progress' tokens if RustOwl
-                   ;; already reports `finished' (e.g. a dropped `end')
-                   ;; and no newer `$/progress' begin arrived since this
-                   ;; request was sent.
-                   (when (and (listp response)
-                              (equal (plist-get response :status) "finished")
-                              sent-progress-active
-                              (rustowl-eglot--server-progress-active-p server)
-                              (eql sent-progress-seq
-                                   (gethash server rustowl-eglot--progress-seq 0))
-                              (not (rustowl-eglot--server-analyze-pending-p
-                                    server)))
-                     (remhash server rustowl-eglot--progress-tokens)
-                     (rustowl-eglot--clear-server-analyzing-status server)
-                     (when-let* ((active-buf
-                                  (rustowl-eglot--active-server-buffer server)))
-                       (unless (eq active-buf buf)
-                         (rustowl-eglot--on-progress-end server))))
-                   (rustowl-eglot--maybe-retry-cursor
-                    server response active)
-                   ;; Never leave a buffer stuck on `RustOwl[...]' when neither
-                   ;; an active `$/progress' token nor an active retry timer can
-                   ;; clear it (e.g. a late cursor reply arriving on an inactive
-                   ;; buffer after `$/progress' already ended).
-                   (when (and (equal rustowl-eglot--status "analyzing")
-                              (not (rustowl-eglot--server-progress-active-p
-                                    server))
-                              (not (and active
-                                        rustowl-eglot-mode
-                                        rustowl-eglot-enable-cursor
-                                        (timerp rustowl-eglot--cursor-timer))))
-                     (setq rustowl-eglot--status nil)
-                     (force-mode-line-update)))))))
+                   (unless (rustowl-eglot--maybe-recover-after-error
+                            server response)
+                     (rustowl-eglot--apply-response response)
+                     ;; Self-heal orphaned `$/progress' tokens if RustOwl
+                     ;; already reports `finished' (e.g. a dropped `end')
+                     ;; and no newer `$/progress' begin arrived since this
+                     ;; request was sent.
+                     (when (and (listp response)
+                                (equal (plist-get response :status) "finished")
+                                sent-progress-active
+                                (rustowl-eglot--server-progress-active-p server)
+                                (eql sent-progress-seq
+                                     (gethash server rustowl-eglot--progress-seq 0))
+                                (not (rustowl-eglot--server-analyze-pending-p
+                                      server)))
+                       (remhash server rustowl-eglot--progress-tokens)
+                       (rustowl-eglot--clear-server-analyzing-status server)
+                       (when-let* ((active-buf
+                                    (rustowl-eglot--active-server-buffer server)))
+                         (unless (eq active-buf buf)
+                           (rustowl-eglot--on-progress-end server))))
+                     (rustowl-eglot--maybe-retry-cursor
+                      server response active)
+                     ;; Never leave a buffer stuck on `RustOwl[...]' when neither
+                     ;; an active `$/progress' token nor an active retry timer can
+                     ;; clear it (e.g. a late cursor reply arriving on an inactive
+                     ;; buffer after `$/progress' already ended).
+                     (when (and (equal rustowl-eglot--status "analyzing")
+                                (not (rustowl-eglot--server-progress-active-p
+                                      server))
+                                (not (and active
+                                          rustowl-eglot-mode
+                                          rustowl-eglot-enable-cursor
+                                          (timerp rustowl-eglot--cursor-timer))))
+                       (setq rustowl-eglot--status nil)
+                       (force-mode-line-update))))))))
          :error-fn
          (lambda (err)
            (when (rustowl-eglot--method-not-found-p err)
@@ -520,6 +551,7 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
      (t
       (let* ((buf (current-buffer))
              (done nil)
+             (was-dirty (gethash server rustowl-eglot--dirty-servers))
              (finish
               (lambda ()
                 (unless done
@@ -533,6 +565,7 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
                     (rustowl-eglot--maybe-schedule-post-analyze-refresh
                      server t))))))
         (cl-incf (gethash server rustowl-eglot--pending-analyzes 0))
+        (remhash server rustowl-eglot--dirty-servers)
         (condition-case err
             (progn
               (jsonrpc-async-request
@@ -580,6 +613,8 @@ When INTERACTIVE-P is non-nil, message the user if unavailable."
                  (rustowl-eglot--clear-stale-analyzing buf server)))
               t)
           (error
+           (when was-dirty
+             (puthash server t rustowl-eglot--dirty-servers))
            (funcall finish)
            (signal (car err) (cdr err)))))))))
 
@@ -737,6 +772,10 @@ active on SERVER, and `rustowl-eglot--max-retries' has not been reached."
               (push buf buffers)))))
       buffers)))
 
+(defun rustowl-eglot--server-any-buffer-modified-p (server)
+  "Return non-nil if any live `rustowl-eglot-mode' buffer on SERVER is modified."
+  (cl-some #'buffer-modified-p (rustowl-eglot--server-buffers server)))
+
 (defun rustowl-eglot--active-server-buffer (server)
   "Return the active `rustowl-eglot-mode' buffer associated with SERVER."
   (let* ((win-buf (window-buffer (selected-window)))
@@ -792,6 +831,15 @@ Cancel any queued post-end refresh timer and mark unmodified
           (rustowl-eglot--schedule-cursor-refresh
            rustowl-eglot--progress-refresh-delay t))))))
 
+(cl-defmethod jsonrpc-connection-send :after
+  ((server eglot-lsp-server) &key method &allow-other-keys)
+  "Mark SERVER dirty when outgoing METHOD is `textDocument/didChange'."
+  (when (and (member method '(:textDocument/didChange
+                              "textDocument/didChange"
+                              textDocument/didChange))
+             (rustowl-eglot--server-buffers server))
+    (puthash server t rustowl-eglot--dirty-servers)))
+
 (cl-defmethod eglot-handle-notification :after
   (server (_method (eql $/progress)) &key token value &allow-other-keys)
   "Track RustOwl `$/progress' notifications from SERVER.
@@ -834,10 +882,12 @@ TOKEN and VALUE are the standard LSP `$/progress' fields."
            (current-buffer)))))
 
 (defun rustowl-eglot--after-change (_beg _end _len)
-  "Clear stale RustOwl overlays, timers, and status when the buffer is edited."
+  "Invalidate stale RustOwl state and mark the server dirty on edits."
+  (cl-incf rustowl-eglot--request-id)
+  (when-let* ((server (rustowl-eglot--server)))
+    (puthash server t rustowl-eglot--dirty-servers))
   (when (or rustowl-eglot--overlays rustowl-eglot--cursor-timer)
     (rustowl-eglot--cancel-timer)
-    (cl-incf rustowl-eglot--request-id)
     (rustowl-eglot-clear-overlays))
   (when (member rustowl-eglot--status '("analyzing" "error"))
     (setq rustowl-eglot--status nil)

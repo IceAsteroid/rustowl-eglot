@@ -1022,5 +1022,763 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                 (kill-buffer buf)))))
       (delete-directory tmpdir t))))
 
+(defconst rustowl-eglot-e2e--undo-recovery-owl-script
+  "import json, pathlib, sys, threading, time, urllib.parse, uuid
+
+def read_msg():
+    hdrs = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b'\\r\\n', b'\\n'):
+            break
+        k, v = line.decode('ascii').split(':', 1)
+        hdrs[k.strip().lower()] = v.strip()
+    return json.loads(sys.stdin.buffer.read(int(hdrs['content-length'])))
+
+write_lock = threading.Lock()
+def send_msg(msg):
+    body = json.dumps(msg).encode('utf-8')
+    with write_lock:
+        sys.stdout.buffer.write(
+            f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode('ascii') + body
+        )
+        sys.stdout.buffer.flush()
+
+state = {
+    'root_dir': None,
+    'status': 'finished',
+    'analyzed': True,
+    'gen': 0,
+    'wdp': False,
+    'wdp_created': 0,
+    'srv_req_id': 1,
+    'active_tokens': set(),
+    'analyze_count': 0,
+    'did_change_count': 0,
+    'cursor_count': 0,
+}
+state_lock = threading.Lock()
+pending_client_replies = {}
+
+def workspace_has_compile_error(root_dir):
+    if not root_dir:
+        return False
+    for rs in pathlib.Path(root_dir).glob('*.rs'):
+        if 'COMPILE_ERROR' in rs.read_text(encoding='utf-8'):
+            return True
+    return False
+
+def create_wdp_token():
+    token = str(uuid.uuid4())
+    ev = threading.Event()
+    entry = [ev, None]
+    with state_lock:
+        req_id = state['srv_req_id']
+        state['srv_req_id'] += 1
+        pending_client_replies[req_id] = entry
+    send_msg({
+        'jsonrpc': '2.0',
+        'id': req_id,
+        'method': 'window/workDoneProgress/create',
+        'params': {'token': token},
+    })
+    ok = ev.wait(timeout=5.0)
+    with state_lock:
+        pending_client_replies.pop(req_id, None)
+        if ok and entry[1] is not None and 'error' not in entry[1]:
+            state['wdp_created'] += 1
+    return token
+
+def run_analysis(gen, use_wdp, root_dir):
+    token = None
+    if use_wdp:
+        token = create_wdp_token()
+        with state_lock:
+            if state['gen'] != gen:
+                return
+            state['active_tokens'].add(token)
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': '$/progress',
+            'params': {
+                'token': token,
+                'value': {'kind': 'begin', 'title': 'RustOwl', 'percentage': 0},
+            },
+        })
+    time.sleep(0.08)
+    if use_wdp:
+        with state_lock:
+            still_active = token in state['active_tokens']
+        if still_active:
+            send_msg({
+                'jsonrpc': '2.0',
+                'method': '$/progress',
+                'params': {
+                    'token': token,
+                    'value': {
+                        'kind': 'report',
+                        'message': 'analyzing demo',
+                        'percentage': 50,
+                    },
+                },
+            })
+    time.sleep(0.08)
+    has_err = workspace_has_compile_error(root_dir)
+    should_end = False
+    with state_lock:
+        if state['gen'] == gen:
+            if token is not None and token in state['active_tokens']:
+                state['active_tokens'].remove(token)
+                should_end = True
+            if has_err:
+                state['analyzed'] = False
+                state['status'] = 'error'
+            else:
+                state['analyzed'] = True
+                state['status'] = 'finished'
+    if should_end:
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': '$/progress',
+            'params': {'token': token, 'value': {'kind': 'end'}},
+        })
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get('method')
+    req_id = msg.get('id')
+    if method is None and req_id is not None:
+        with state_lock:
+            entry = pending_client_replies.get(req_id)
+        if entry is not None:
+            entry[1] = msg
+            entry[0].set()
+        continue
+    if method == 'initialize':
+        params = msg.get('params', {})
+        caps = params.get('capabilities', {})
+        use_wdp = bool(caps.get('window', {}).get('workDoneProgress', False))
+        root_uri = params.get('rootUri')
+        root_dir = urllib.parse.unquote(urllib.parse.urlparse(root_uri).path) if root_uri else None
+        has_err = workspace_has_compile_error(root_dir)
+        with state_lock:
+            state['root_dir'] = root_dir
+            state['wdp'] = use_wdp
+            state['analyzed'] = not has_err
+            state['status'] = 'error' if has_err else 'finished'
+        send_msg({
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {
+                'capabilities': {
+                    'textDocumentSync': {'openClose': True, 'change': 2, 'save': True},
+                }
+            },
+        })
+    elif method == 'textDocument/didChange':
+        with state_lock:
+            cancelled = list(state['active_tokens'])
+            state['active_tokens'].clear()
+            state['did_change_count'] += 1
+            state['gen'] += 1
+            state['analyzed'] = False
+            state['status'] = 'error'
+        for tok in cancelled:
+            send_msg({
+                'jsonrpc': '2.0',
+                'method': '$/progress',
+                'params': {'token': tok, 'value': {'kind': 'end'}},
+            })
+    elif method == 'rustowl/analyze':
+        with state_lock:
+            state['analyze_count'] += 1
+            state['gen'] += 1
+            gen = state['gen']
+            state['status'] = 'analyzing'
+            state['analyzed'] = False
+            use_wdp = state['wdp']
+            root_dir = state['root_dir']
+        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
+        threading.Thread(
+            target=run_analysis, args=(gen, use_wdp, root_dir), daemon=True
+        ).start()
+    elif method == 'rustowl/cursor':
+        with state_lock:
+            state['cursor_count'] += 1
+            analyzed = state['analyzed']
+            status = state['status']
+            an_cnt = state['analyze_count']
+            dc_cnt = state['did_change_count']
+            wdp_cnt = state['wdp_created']
+            cur_cnt = state['cursor_count']
+        decos = []
+        if analyzed:
+            decos = [{
+                'type': 'definitely_live',
+                'range': {
+                    'start': {'line': 0, 'character': 0},
+                    'end': {'line': 0, 'character': 2},
+                },
+                'hover_text': f'ok (analyzes {an_cnt}, didChanges {dc_cnt}, wdp {wdp_cnt}, cursors {cur_cnt})',
+                'overlapped': False,
+            }]
+        send_msg({
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {'is_analyzed': analyzed, 'status': status, 'decorations': decos},
+        })
+    elif method == 'shutdown':
+        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': None})
+    elif method == 'exit':
+        break
+    elif req_id is not None:
+        send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'nope'}})
+"
+  "Mock RustOwl v0.4.0 server wiping cache on `didChange' and checking disk.")
+
+(defun rustowl-eglot-e2e--flush-did-change ()
+  "Flush pending Eglot `didChange' notifications in the current buffer.
+Emacs batch mode does not run `run-with-idle-timer' callbacks automatically,
+so E2E tests flush `eglot--change-idle-timer' explicitly."
+  (when (and (boundp 'eglot--change-idle-timer)
+             (timerp eglot--change-idle-timer))
+    (cancel-timer eglot--change-idle-timer)
+    (setq eglot--change-idle-timer nil))
+  (eglot--signal-textDocument/didChange))
+
+(defun rustowl-eglot-e2e--run-insert-undo-recovery-test (report-progress)
+  "Run Insert + Undo recovery E2E test with REPORT-PROGRESS."
+  (let* ((python (or (executable-find "python3")
+                     (ert-skip "python3 not found")))
+         (rass-ok (= 0 (call-process python nil nil nil
+                                     "-c" "import rassumfrassum")))
+         (_ (unless rass-ok (ert-skip "rassumfrassum not importable in PYTHONPATH")))
+         (preset (rustowl-eglot-bundled-preset-file))
+         (tmpdir (make-temp-file "rustowl-eglot-e2e-undo-" t))
+         (ra-bin (expand-file-name "rust-analyzer" tmpdir))
+         (owl-bin (expand-file-name "rustowl" tmpdir))
+         (main-file (expand-file-name "main.rs" tmpdir))
+         (cargo-file (expand-file-name "Cargo.toml" tmpdir)))
+    (unwind-protect
+        (progn
+          (should
+           (= 0 (call-process
+                 python nil nil nil "-c"
+                 (format
+                  "import sys, pathlib; sys.path.insert(0, %S); import test_preset as t; \
+p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_SCRIPT); p1.chmod(0o755)"
+                  (expand-file-name "tests" (file-name-directory (locate-library "rustowl-eglot")))
+                  ra-bin))))
+          (with-temp-file owl-bin
+            (insert "#!" python "\n" rustowl-eglot-e2e--undo-recovery-owl-script))
+          (set-file-modes owl-bin #o755)
+          (with-temp-file cargo-file
+            (insert "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"))
+          (with-temp-file main-file
+            (insert "fn main() { let x = 1; }\n"))
+
+          (let* ((process-environment
+                  (append (list (format "RASS_RUST_ANALYZER=%s" ra-bin)
+                                (format "RASS_RUSTOWL=%s" owl-bin))
+                          process-environment))
+                 (eglot-server-programs
+                  (list (cons '(prog-mode text-mode)
+                              (list python "-m" "rassumfrassum"
+                                    "--log-level" "warn"
+                                    preset))))
+                 (eglot-sync-connect t)
+                 (eglot-autoshutdown t)
+                 (eglot-report-progress report-progress)
+                 (rustowl-eglot-cursor-timeout 0.1)
+                 (orig-win-buf (window-buffer (selected-window)))
+                 (buf nil)
+                 (saw-error-status nil)
+                 (status-watcher
+                  (lambda (_sym newval op where)
+                    (when (and (eq op 'set)
+                               (eq where buf)
+                               (equal newval "error"))
+                      (setq saw-error-status t)))))
+            (add-variable-watcher 'rustowl-eglot--status status-watcher)
+            (unwind-protect
+                (progn
+                  (setq buf (find-file-noselect main-file))
+                  (set-window-buffer (selected-window) buf)
+                  (with-current-buffer buf
+                    (prog-mode)
+                    (call-interactively #'eglot)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer)
+                    (goto-char (point-min))
+                    ;; Initial overlays work before any edits.
+                    (rustowl-eglot-cursor)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda () (= (length rustowl-eglot--overlays) 1))
+                             5.0))
+                    (should (string-match-p
+                             "analyzes 0"
+                             (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+
+                    ;; Insert + Undo returns `(buffer-modified-p)' to nil while
+                    ;; leaving pending Eglot `didChange' queued.
+                    (undo-boundary)
+                    (save-excursion
+                      (goto-char (+ (point-min) 20))
+                      (insert " "))
+                    (should (buffer-modified-p))
+                    (should (null rustowl-eglot--overlays))
+                    (undo-boundary)
+                    (undo)
+                    (should-not (buffer-modified-p))
+                    (should-not (jsonrpc-connection-ready-p
+                                 (eglot-current-server) :rustowl/cursor))
+
+                    ;; Calling `rustowl-eglot-cursor' before `didChange' flushes
+                    ;; must defer rather than returning stale pre-wipe overlays.
+                    (rustowl-eglot-cursor)
+                    (accept-process-output nil 0.15)
+                    (should (null rustowl-eglot--overlays))
+
+                    ;; Flushing `didChange' wipes server cache, then releases the
+                    ;; deferred `rustowl/cursor' -> `"error"' -> recovery
+                    ;; `rustowl/analyze' -> fresh overlays without flashing `"error"'.
+                    (rustowl-eglot-e2e--flush-did-change)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda ()
+                               (and (= (length rustowl-eglot--overlays) 1)
+                                    (equal rustowl-eglot--status "finished")))
+                             5.0))
+                    (should-not saw-error-status)
+                    (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+                      (should (string-match-p "analyzes 1" hover))
+                      (should (string-match-p "didChanges 1" hover))
+                      (should (string-match-p
+                               (if report-progress "wdp 1" "wdp 0")
+                               hover)))
+                    (rustowl-eglot-mode -1)))
+              (remove-variable-watcher 'rustowl-eglot--status status-watcher)
+              (when (buffer-live-p orig-win-buf)
+                (set-window-buffer (selected-window) orig-win-buf))
+              (when (and buf (buffer-live-p buf))
+                (with-current-buffer buf
+                  (when (eglot-current-server)
+                    (ignore-errors (eglot-shutdown (eglot-current-server)))))
+                (kill-buffer buf)))))
+      (delete-directory tmpdir t))))
+
+(ert-deftest rustowl-eglot-e2e-insert-undo-recovery ()
+  "Insert + Undo defers `rustowl/cursor' behind `didChange' and recovers via progress."
+  (rustowl-eglot-e2e--run-insert-undo-recovery-test t))
+
+(ert-deftest rustowl-eglot-e2e-insert-undo-recovery-without-progress ()
+  "Insert + Undo recovers via fallback timer when `eglot-report-progress' is nil."
+  (rustowl-eglot-e2e--run-insert-undo-recovery-test nil))
+
+(ert-deftest rustowl-eglot-e2e-sibling-recovery-and-modified-guard ()
+  "Sibling buffer does not recover while another buffer is modified, and recovers once undone."
+  (let* ((python (or (executable-find "python3")
+                     (ert-skip "python3 not found")))
+         (rass-ok (= 0 (call-process python nil nil nil
+                                     "-c" "import rassumfrassum")))
+         (_ (unless rass-ok (ert-skip "rassumfrassum not importable in PYTHONPATH")))
+         (preset (rustowl-eglot-bundled-preset-file))
+         (tmpdir (make-temp-file "rustowl-eglot-e2e-sib-undo-" t))
+         (ra-bin (expand-file-name "rust-analyzer" tmpdir))
+         (owl-bin (expand-file-name "rustowl" tmpdir))
+         (main-file (expand-file-name "main.rs" tmpdir))
+         (lib-file (expand-file-name "lib.rs" tmpdir))
+         (cargo-file (expand-file-name "Cargo.toml" tmpdir)))
+    (unwind-protect
+        (progn
+          (should
+           (= 0 (call-process
+                 python nil nil nil "-c"
+                 (format
+                  "import sys, pathlib; sys.path.insert(0, %S); import test_preset as t; \
+p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_SCRIPT); p1.chmod(0o755)"
+                  (expand-file-name "tests" (file-name-directory (locate-library "rustowl-eglot")))
+                  ra-bin))))
+          (with-temp-file owl-bin
+            (insert "#!" python "\n" rustowl-eglot-e2e--undo-recovery-owl-script))
+          (set-file-modes owl-bin #o755)
+          (with-temp-file cargo-file
+            (insert "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"))
+          (with-temp-file main-file
+            (insert "fn main() { let x = 1; }\n"))
+          (with-temp-file lib-file
+            (insert "pub fn helper() { let y = 1; }\n"))
+
+          (let ((process-environment
+                 (append (list (format "RASS_RUST_ANALYZER=%s" ra-bin)
+                               (format "RASS_RUSTOWL=%s" owl-bin))
+                         process-environment))
+                (eglot-server-programs
+                 (list (cons '(prog-mode text-mode)
+                             (list python "-m" "rassumfrassum"
+                                   "--log-level" "warn"
+                                   preset))))
+                (eglot-sync-connect t)
+                (eglot-autoshutdown t)
+                (eglot-report-progress t)
+                (orig-win-buf (window-buffer (selected-window)))
+                (buf-main nil)
+                (buf-lib nil))
+            (unwind-protect
+                (progn
+                  (setq buf-main (find-file-noselect main-file))
+                  (setq buf-lib (find-file-noselect lib-file))
+                  (set-window-buffer (selected-window) buf-main)
+                  (with-current-buffer buf-main
+                    (prog-mode)
+                    (call-interactively #'eglot)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer))
+                  (with-current-buffer buf-lib
+                    (prog-mode)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer)
+                    (goto-char (point-min)))
+
+                  ;; Edit `buf-main' (leaving it modified) and flush `didChange'
+                  ;; so RustOwl wipes its workspace-wide cache.
+                  (with-current-buffer buf-main
+                    (undo-boundary)
+                    (save-excursion
+                      (goto-char (+ (point-min) 20))
+                      (insert " "))
+                    (should (buffer-modified-p))
+                    (rustowl-eglot-e2e--flush-did-change))
+
+                  ;; Clean sibling `buf-lib' queries cursor while `buf-main' is
+                  ;; still modified: must receive `"error"' and NOT recover.
+                  (set-window-buffer (selected-window) buf-lib)
+                  (with-current-buffer buf-lib
+                    (rustowl-eglot-cursor)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda () (equal rustowl-eglot--status "error"))
+                             5.0))
+                    (accept-process-output nil 0.25)
+                    (should (equal rustowl-eglot--status "error"))
+                    (should (null rustowl-eglot--overlays))
+                    (should-not (rustowl-eglot--server-progress-active-p
+                                 (rustowl-eglot--server)))
+                    (should-not (rustowl-eglot--server-analyze-pending-p
+                                 (rustowl-eglot--server)))
+                    (should (gethash (rustowl-eglot--server)
+                                     rustowl-eglot--dirty-servers)))
+
+                  ;; Undo `buf-main' back to unmodified and flush `didChange'.
+                  (with-current-buffer buf-main
+                    (undo-boundary)
+                    (undo)
+                    (should-not (buffer-modified-p))
+                    (rustowl-eglot-e2e--flush-did-change))
+
+                  ;; Now sibling `buf-lib' recovers via one-shot `rustowl/analyze'.
+                  (set-window-buffer (selected-window) buf-lib)
+                  (with-current-buffer buf-lib
+                    (rustowl-eglot-cursor)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda ()
+                               (and (= (length rustowl-eglot--overlays) 1)
+                                    (equal rustowl-eglot--status "finished")))
+                             5.0))
+                    (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+                      (should (string-match-p "analyzes 1" hover))
+                      (should (string-match-p "wdp 1" hover))))
+
+                  (with-current-buffer buf-main (rustowl-eglot-mode -1))
+                  (with-current-buffer buf-lib (rustowl-eglot-mode -1)))
+              (when (buffer-live-p orig-win-buf)
+                (set-window-buffer (selected-window) orig-win-buf))
+              (when (and buf-main (buffer-live-p buf-main))
+                (with-current-buffer buf-main
+                  (when (eglot-current-server)
+                    (ignore-errors (eglot-shutdown (eglot-current-server)))))
+                (kill-buffer buf-main))
+              (when (and buf-lib (buffer-live-p buf-lib))
+                (kill-buffer buf-lib)))))
+      (delete-directory tmpdir t))))
+
+(ert-deftest rustowl-eglot-e2e-no-retry-loop-on-compile-error ()
+  "Genuine compile error runs at most one recovery analyze after Insert + Undo."
+  (let* ((python (or (executable-find "python3")
+                     (ert-skip "python3 not found")))
+         (rass-ok (= 0 (call-process python nil nil nil
+                                     "-c" "import rassumfrassum")))
+         (_ (unless rass-ok (ert-skip "rassumfrassum not importable in PYTHONPATH")))
+         (preset (rustowl-eglot-bundled-preset-file))
+         (tmpdir (make-temp-file "rustowl-eglot-e2e-err-" t))
+         (ra-bin (expand-file-name "rust-analyzer" tmpdir))
+         (owl-bin (expand-file-name "rustowl" tmpdir))
+         (main-file (expand-file-name "main.rs" tmpdir))
+         (cargo-file (expand-file-name "Cargo.toml" tmpdir)))
+    (unwind-protect
+        (progn
+          (should
+           (= 0 (call-process
+                 python nil nil nil "-c"
+                 (format
+                  "import sys, pathlib; sys.path.insert(0, %S); import test_preset as t; \
+p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_SCRIPT); p1.chmod(0o755)"
+                  (expand-file-name "tests" (file-name-directory (locate-library "rustowl-eglot")))
+                  ra-bin))))
+          (with-temp-file owl-bin
+            (insert "#!" python "\n" rustowl-eglot-e2e--undo-recovery-owl-script))
+          (set-file-modes owl-bin #o755)
+          (with-temp-file cargo-file
+            (insert "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"))
+          (with-temp-file main-file
+            (insert "fn main() { COMPILE_ERROR; let x = 1; }\n"))
+
+          (let ((process-environment
+                 (append (list (format "RASS_RUST_ANALYZER=%s" ra-bin)
+                               (format "RASS_RUSTOWL=%s" owl-bin))
+                         process-environment))
+                (eglot-server-programs
+                 (list (cons '(prog-mode text-mode)
+                             (list python "-m" "rassumfrassum"
+                                   "--log-level" "warn"
+                                   preset))))
+                (eglot-sync-connect t)
+                (eglot-autoshutdown t)
+                (eglot-report-progress t)
+                (orig-win-buf (window-buffer (selected-window)))
+                (buf nil))
+            (unwind-protect
+                (progn
+                  (setq buf (find-file-noselect main-file))
+                  (set-window-buffer (selected-window) buf)
+                  (with-current-buffer buf
+                    (prog-mode)
+                    (call-interactively #'eglot)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer)
+                    (goto-char (point-min))
+
+                    ;; Insert + Undo on broken file marks server dirty.
+                    (undo-boundary)
+                    (save-excursion
+                      (goto-char (point-max))
+                      (insert " "))
+                    (undo-boundary)
+                    (undo)
+                    (should-not (buffer-modified-p))
+                    (rustowl-eglot-e2e--flush-did-change)
+
+                    ;; First cursor triggers ONE-SHOT recovery analyze #1, which
+                    ;; fails compilation on disk; post-`end' cursor then receives
+                    ;; `"error"' and must NOT trigger a second recovery analyze.
+                    (rustowl-eglot-cursor)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda ()
+                               (and (equal rustowl-eglot--status "error")
+                                    (not (rustowl-eglot--server-progress-active-p
+                                          (rustowl-eglot--server)))
+                                    (not (rustowl-eglot--server-analyze-pending-p
+                                          (rustowl-eglot--server)))
+                                    (null rustowl-eglot--cursor-timer)))
+                             5.0))
+                    (should-not (gethash (rustowl-eglot--server)
+                                         rustowl-eglot--dirty-servers))
+
+                    ;; Another cursor query still stays `"error"' with no loop.
+                    (rustowl-eglot-cursor)
+                    (accept-process-output nil 0.30)
+                    (should (equal rustowl-eglot--status "error"))
+                    (should (null rustowl-eglot--overlays))
+                    (should-not (rustowl-eglot--server-progress-active-p
+                                 (rustowl-eglot--server)))
+
+                    ;; Fix the compile error and save (analyze #2) to prove total
+                    ;; analyzes on the server equals exactly 2 (1 recovery + 1 save).
+                    (save-excursion
+                      (goto-char (point-min))
+                      (should (search-forward "COMPILE_ERROR; " nil t))
+                      (replace-match ""))
+                    (save-buffer)
+                    (should (rustowl-eglot-e2e--wait-for
+                             (lambda ()
+                               (and (= (length rustowl-eglot--overlays) 1)
+                                    (equal rustowl-eglot--status "finished")))
+                             5.0))
+                    (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+                      (should (string-match-p "analyzes 2" hover))
+                      (should (string-match-p "wdp 2" hover)))
+                    (rustowl-eglot-mode -1)))
+              (when (buffer-live-p orig-win-buf)
+                (set-window-buffer (selected-window) orig-win-buf))
+              (when (and buf (buffer-live-p buf))
+                (with-current-buffer buf
+                  (when (eglot-current-server)
+                    (ignore-errors (eglot-shutdown (eglot-current-server)))))
+                (kill-buffer buf)))))
+      (delete-directory tmpdir t))))
+
+(ert-deftest rustowl-eglot-e2e-delayed-did-change-cross-buffer-recovery ()
+  "Delayed sibling `didChange' re-marks server dirty and recovers after cancellation."
+  (let* ((python (or (executable-find "python3")
+                     (ert-skip "python3 not found")))
+         (rass-ok (= 0 (call-process python nil nil nil
+                                     "-c" "import rassumfrassum")))
+         (_ (unless rass-ok (ert-skip "rassumfrassum not importable in PYTHONPATH")))
+         (preset (rustowl-eglot-bundled-preset-file))
+         (tmpdir (make-temp-file "rustowl-eglot-e2e-xbuf-" t))
+         (ra-bin (expand-file-name "rust-analyzer" tmpdir))
+         (owl-bin (expand-file-name "rustowl" tmpdir))
+         (main-file (expand-file-name "main.rs" tmpdir))
+         (lib-file (expand-file-name "lib.rs" tmpdir))
+         (cargo-file (expand-file-name "Cargo.toml" tmpdir)))
+    (unwind-protect
+        (progn
+          (should
+           (= 0 (call-process
+                 python nil nil nil "-c"
+                 (format
+                  "import sys, pathlib; sys.path.insert(0, %S); import test_preset as t; \
+p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_SCRIPT); p1.chmod(0o755)"
+                  (expand-file-name "tests" (file-name-directory (locate-library "rustowl-eglot")))
+                  ra-bin))))
+          (with-temp-file owl-bin
+            (insert "#!" python "\n" rustowl-eglot-e2e--undo-recovery-owl-script))
+          (set-file-modes owl-bin #o755)
+          (with-temp-file cargo-file
+            (insert "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"))
+          (with-temp-file main-file
+            (insert "fn main() { let x = 1; }\n"))
+          (with-temp-file lib-file
+            (insert "pub fn helper() { let y = 1; }\n"))
+
+          (let ((process-environment
+                 (append (list (format "RASS_RUST_ANALYZER=%s" ra-bin)
+                               (format "RASS_RUSTOWL=%s" owl-bin))
+                         process-environment))
+                (eglot-server-programs
+                 (list (cons '(prog-mode text-mode)
+                             (list python "-m" "rassumfrassum"
+                                   "--log-level" "warn"
+                                   preset))))
+                (eglot-sync-connect t)
+                (eglot-autoshutdown t)
+                (eglot-report-progress t)
+                (orig-win-buf (window-buffer (selected-window)))
+                (buf-main nil)
+                (buf-lib nil))
+            (unwind-protect
+                (progn
+                  (setq buf-main (find-file-noselect main-file))
+                  (setq buf-lib (find-file-noselect lib-file))
+                  (set-window-buffer (selected-window) buf-main)
+                  (with-current-buffer buf-main
+                    (prog-mode)
+                    (call-interactively #'eglot)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer))
+                  (with-current-buffer buf-lib
+                    (prog-mode)
+                    (should (eglot-managed-p))
+                    (rustowl-eglot-mode 1)
+                    (rustowl-eglot--cancel-timer)
+                    (goto-char (point-min)))
+
+                  ;; Case 1: `buf-main' flushes `didChange' #1, then undoes
+                  ;; (queuing `didChange' #2); `buf-lib' starts recovery before
+                  ;; `didChange' #2 flushes and cancels it.  Outgoing `didChange'
+                  ;; #2 re-marks the server dirty so `buf-lib' recovers cleanly.
+                  (with-current-buffer buf-main
+                    (undo-boundary)
+                    (save-excursion
+                      (goto-char (+ (point-min) 20))
+                      (insert " "))
+                    (rustowl-eglot-e2e--flush-did-change)
+                    (undo-boundary)
+                    (undo)
+                    (should-not (buffer-modified-p)))
+                  (set-window-buffer (selected-window) buf-lib)
+                  (with-current-buffer buf-lib
+                    (rustowl-eglot-cursor))
+                  (should (rustowl-eglot-e2e--wait-for
+                           (lambda ()
+                             (with-current-buffer buf-lib
+                               (rustowl-eglot--server-progress-active-p
+                                (rustowl-eglot--server))))
+                           5.0))
+                  (with-current-buffer buf-main
+                    (rustowl-eglot-e2e--flush-did-change))
+                  (should (rustowl-eglot-e2e--wait-for
+                           (lambda ()
+                             (with-current-buffer buf-lib
+                               (and (= (length rustowl-eglot--overlays) 1)
+                                    (equal rustowl-eglot--status "finished"))))
+                           5.0))
+                  (with-current-buffer buf-lib
+                    (should-not (gethash (rustowl-eglot--server)
+                                         rustowl-eglot--dirty-servers))
+                    (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+                      (should (string-match-p "analyzes 2" hover))
+                      (should (string-match-p "didChanges 2" hover))))
+
+                  ;; Case 2: `buf-lib' saves while `buf-main' has a pending undo
+                  ;; `didChange'; `buf-main' flushes mid-analysis and cancels
+                  ;; `buf-lib''s analyze.  Outgoing `didChange' re-marks the
+                  ;; server dirty so `buf-lib' recovers instead of sticking.
+                  (with-current-buffer buf-lib
+                    (save-excursion
+                      (goto-char (point-max))
+                      (insert " ")))
+                  (with-current-buffer buf-main
+                    (undo-boundary)
+                    (save-excursion
+                      (goto-char (+ (point-min) 20))
+                      (insert " "))
+                    (undo-boundary)
+                    (undo)
+                    (should-not (buffer-modified-p)))
+                  (set-window-buffer (selected-window) buf-lib)
+                  (with-current-buffer buf-lib
+                    (save-buffer))
+                  (should (rustowl-eglot-e2e--wait-for
+                           (lambda ()
+                             (with-current-buffer buf-lib
+                               (rustowl-eglot--server-progress-active-p
+                                (rustowl-eglot--server))))
+                           5.0))
+                  (with-current-buffer buf-main
+                    (rustowl-eglot-e2e--flush-did-change))
+                  (should (rustowl-eglot-e2e--wait-for
+                           (lambda ()
+                             (with-current-buffer buf-lib
+                               (and (= (length rustowl-eglot--overlays) 1)
+                                    (equal rustowl-eglot--status "finished"))))
+                           5.0))
+                  (with-current-buffer buf-lib
+                    (should-not (gethash (rustowl-eglot--server)
+                                         rustowl-eglot--dirty-servers))
+                    (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
+                      (should (string-match-p "analyzes 4" hover))
+                      (should (string-match-p "wdp 4" hover))))
+
+                  (with-current-buffer buf-main (rustowl-eglot-mode -1))
+                  (with-current-buffer buf-lib (rustowl-eglot-mode -1)))
+              (when (buffer-live-p orig-win-buf)
+                (set-window-buffer (selected-window) orig-win-buf))
+              (when (and buf-main (buffer-live-p buf-main))
+                (with-current-buffer buf-main
+                  (when (eglot-current-server)
+                    (ignore-errors (eglot-shutdown (eglot-current-server)))))
+                (kill-buffer buf-main))
+              (when (and buf-lib (buffer-live-p buf-lib))
+                (kill-buffer buf-lib)))))
+      (delete-directory tmpdir t))))
+
 (provide 'e2e_eglot_test)
 ;;; e2e_eglot_test.el ends here
