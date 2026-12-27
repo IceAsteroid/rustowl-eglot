@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -449,15 +450,30 @@ class TestRustOwlPreset(unittest.TestCase):
                         stream.close()
 
     def test_rustowl_progress_notifications_forwarded(self):
-        """RustOwl `$/progress` notifications pass through the multiplexer intact."""
+        """RustOwl v0.4.0 `window/workDoneProgress/create` and `$/progress` pass through intact."""
         progress_script = MOCK_RUSTOWL_SCRIPT.replace(
+            "import json, sys",
+            "import json, sys, uuid",
+        ).replace(
             '            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})',
             (
-                '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
-                '"params": {"token": 0, "value": {"kind": "begin", "title": "RustOwl", "percentage": 0}}})\n'
                 '            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})\n'
+                '            token = str(uuid.uuid4())\n'
+                '            send_msg({\n'
+                '                "jsonrpc": "2.0",\n'
+                '                "id": 1,\n'
+                '                "method": "window/workDoneProgress/create",\n'
+                '                "params": {"token": token},\n'
+                '            })\n'
+                '            wdp_reply = read_msg()\n'
+                '            if wdp_reply is None or wdp_reply.get("id") != 1 or "error" in wdp_reply:\n'
+                '                raise RuntimeError(f"unexpected workDoneProgress/create reply: {wdp_reply}")\n'
                 '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
-                '"params": {"token": 0, "value": {"kind": "end"}}})'
+                '"params": {"token": token, "value": {"kind": "begin", "title": "RustOwl", "percentage": 0}}})\n'
+                '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
+                '"params": {"token": token, "value": {"kind": "report", "message": "analyzing demo", "percentage": 50}}})\n'
+                '            send_msg({"jsonrpc": "2.0", "method": "$/progress", '
+                '"params": {"token": token, "value": {"kind": "end"}}})'
             ),
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -512,17 +528,43 @@ class TestRustOwlPreset(unittest.TestCase):
                     proc.stdin,
                     {"jsonrpc": "2.0", "id": 2, "method": "rustowl/analyze", "params": {}},
                 )
-                msgs = [_read_lsp(proc.stdout) for _ in range(3)]
-                progress = [m for m in msgs if m and m.get("method") == "$/progress"]
-                replies = [m for m in msgs if m and m.get("id") == 2]
+                # Real RustOwl v0.4.0 replies `{}` first, then requests
+                # `window/workDoneProgress/create` with a UUID v4 string token.
+                first_two = [_read_lsp(proc.stdout), _read_lsp(proc.stdout)]
+                replies = [m for m in first_two if m and m.get("id") == 2 and "method" not in m]
+                wdp_reqs = [
+                    m
+                    for m in first_two
+                    if m and m.get("method") == "window/workDoneProgress/create"
+                ]
                 self.assertEqual(len(replies), 1)
                 self.assertEqual(replies[0]["result"], {})
-                self.assertEqual(len(progress), 2)
-                self.assertEqual(progress[0]["params"]["token"], 0)
+                self.assertEqual(len(wdp_reqs), 1)
+                wdp_req = wdp_reqs[0]
+                self.assertIsNotNone(wdp_req.get("id"))
+                token = wdp_req["params"]["token"]
+                self.assertIsInstance(token, str)
+                self.assertEqual(uuid.UUID(token).version, 4)
+
+                # Acknowledge `window/workDoneProgress/create`; RustOwl then emits
+                # `$/progress` begin, report, and end with the same UUID token.
+                _write_lsp(
+                    proc.stdin,
+                    {"jsonrpc": "2.0", "id": wdp_req["id"], "result": None},
+                )
+                progress = [_read_lsp(proc.stdout) for _ in range(3)]
+                self.assertTrue(
+                    all(m and m.get("method") == "$/progress" for m in progress),
+                    f"Unexpected progress messages: {progress}",
+                )
+                self.assertEqual(progress[0]["params"]["token"], token)
                 self.assertEqual(progress[0]["params"]["value"]["kind"], "begin")
                 self.assertEqual(progress[0]["params"]["value"]["title"], "RustOwl")
-                self.assertEqual(progress[1]["params"]["token"], 0)
-                self.assertEqual(progress[1]["params"]["value"]["kind"], "end")
+                self.assertEqual(progress[1]["params"]["token"], token)
+                self.assertEqual(progress[1]["params"]["value"]["kind"], "report")
+                self.assertEqual(progress[1]["params"]["value"]["percentage"], 50)
+                self.assertEqual(progress[2]["params"]["token"], token)
+                self.assertEqual(progress[2]["params"]["value"]["kind"], "end")
 
                 _write_lsp(proc.stdin, {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None})
                 _read_lsp(proc.stdout)

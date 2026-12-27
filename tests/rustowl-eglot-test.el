@@ -507,7 +507,32 @@
                          (lambda () (cl-incf cursor-calls))))
                 (rustowl-eglot--cursor-call-in rust-buf))
               (should (= cursor-calls 1))
-              (should (null rustowl-eglot--cursor-timer)))
+              (should (null rustowl-eglot--cursor-timer))
+
+              ;; RustOwl v0.4.0 UUID v4 string tokens with `report' notifications
+              ;; also track cleanly and refresh only on `end'.
+              (let ((uuid-tok "550e8400-e29b-41d4-a716-446655440000"))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "begin" :title "RustOwl" :percentage 0))
+                (should (rustowl-eglot--server-progress-active-p fake-server))
+                (should (equal rustowl-eglot--status "analyzing"))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "report" :message "analyzing demo" :percentage 50))
+                (should (rustowl-eglot--server-progress-active-p fake-server))
+                (should (equal rustowl-eglot--status "analyzing"))
+                (should (null rustowl-eglot--cursor-timer))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "end"))
+                (should-not (rustowl-eglot--server-progress-active-p fake-server))
+                (should (null rustowl-eglot--status))
+                (should (timerp rustowl-eglot--cursor-timer))
+                (rustowl-eglot--cancel-timer)))
           (rustowl-eglot-mode -1))))))
 
 (ert-deftest rustowl-eglot-test-analyzing-retry-fallback ()
@@ -1718,6 +1743,534 @@
               (rustowl-eglot--cursor-call-in (current-buffer))
               (should (null rustowl-eglot--status))))
         (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-send-cursor-passes-deferred ()
+  "Verify `rustowl/cursor' passes `:deferred :rustowl/cursor' to `jsonrpc-async-request'."
+  (let ((rustowl-eglot--unsupported-cursor-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (sent-method nil)
+        (sent-deferred nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (cl-letf (((symbol-function 'rustowl-eglot--server)
+                 (lambda () fake-server))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_conn method _params &rest args)
+                   (setq sent-method method
+                         sent-deferred (plist-get args :deferred)))))
+        (rustowl-eglot--send-cursor
+         '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+        (should (eq sent-method :rustowl/cursor))
+        (should (eq sent-deferred :rustowl/cursor))))))
+
+(ert-deftest rustowl-eglot-test-after-change-unconditional-req-id-and-dirty ()
+  "`rustowl-eglot--after-change' always bumps `request-id' and marks the server dirty."
+  (let ((rustowl-eglot--dirty-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (server-1 (list 'rustowl-srv-1))
+        (server-2 (list 'rustowl-srv-2))
+        (cursor-cb nil))
+    (with-temp-buffer
+      (insert "let x = 1;")
+      (set-buffer-modified-p nil)
+      (goto-char (+ (point-min) 4))
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () server-1))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn method _params &rest args)
+                       (when (eq method :rustowl/cursor)
+                         (setq cursor-cb (plist-get args :success-fn))))))
+            ;; Even with no overlays and no active timer, an edit bumps request-id
+            ;; and marks `server-1' dirty.
+            (should (null rustowl-eglot--overlays))
+            (should (null rustowl-eglot--cursor-timer))
+            (should-not (gethash server-1 rustowl-eglot--dirty-servers))
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (let ((req-before rustowl-eglot--request-id)
+                  (tick-before (buffer-chars-modified-tick)))
+              ;; Text-property edit does NOT change `buffer-chars-modified-tick',
+              ;; yet must still bump `request-id' and mark `server-1' dirty to
+              ;; stay synced with Eglot's `eglot--after-change'.
+              (put-text-property 1 4 'rustowl-test-prop t)
+              (should (eql (buffer-chars-modified-tick) tick-before))
+              (should (> rustowl-eglot--request-id req-before))
+              (should (gethash server-1 rustowl-eglot--dirty-servers))
+              ;; Even if buffer is marked unmodified with same point and tick,
+              ;; the pre-edit cursor reply is discarded via the bumped request-id.
+              (set-buffer-modified-p nil)
+              (funcall cursor-cb
+                       (list :is_analyzed t
+                             :status "finished"
+                             :decorations
+                             (vector (rustowl-eglot-test--make-deco
+                                      "definitely_live" nil "stale" 0 4 0 5))))
+              (should (null rustowl-eglot--overlays)))
+
+            ;; `rustowl/analyze' dispatch clears only `server-1' dirty flag.
+            (puthash server-2 t rustowl-eglot--dirty-servers)
+            (rustowl-eglot--analyze-request)
+            (should-not (gethash server-1 rustowl-eglot--dirty-servers))
+            (should (gethash server-2 rustowl-eglot--dirty-servers))
+
+            ;; Synchronous error during `rustowl/analyze' dispatch preserves dirty flag.
+            (puthash server-1 t rustowl-eglot--dirty-servers)
+            (cl-letf (((symbol-function 'jsonrpc-async-request)
+                       (lambda (&rest _args) (error "broken pipe"))))
+              (should-error (rustowl-eglot--analyze-request)))
+            (should (gethash server-1 rustowl-eglot--dirty-servers)))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-insert-undo-recovery ()
+  "Insert + Undo back to saved state triggers one-shot recovery `rustowl/analyze'."
+  (let ((rustowl-eglot--dirty-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (cursor-cb nil)
+        (analyze-calls 0)
+        (analyze-cb nil))
+    (with-temp-buffer
+      (insert "let x = 1;\n")
+      (set-buffer-modified-p nil)
+      (setq buffer-undo-list nil)
+      (goto-char (+ (point-min) 4))
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn method _params &rest args)
+                       (pcase method
+                         (:rustowl/cursor
+                          (setq cursor-cb (plist-get args :success-fn)))
+                         (:rustowl/analyze
+                          (cl-incf analyze-calls)
+                          (setq analyze-cb (plist-get args :success-fn)))))))
+            ;; Edit and undo back to unmodified state.
+            (undo-boundary)
+            (save-excursion
+              (goto-char (point-max))
+              (insert " "))
+            (should (buffer-modified-p))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+            (undo-boundary)
+            (undo)
+            (should-not (buffer-modified-p))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+
+            ;; A `"finished"' cursor reply (e.g., before delayed didChange) does
+            ;; NOT clear the dirty flag.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed t
+                           :status "finished"
+                           :decorations
+                           (vector (rustowl-eglot-test--make-deco
+                                    "definitely_live" nil "x lives" 0 4 0 5))))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+            (should (= analyze-calls 0))
+
+            ;; Now `rustowl/cursor' receives `status: "error"' (cache wiped by
+            ;; didChange): recovery dispatches `rustowl/analyze', clears dirty
+            ;; flag and stale overlays/timer, and does NOT flash `"error"'.
+            (rustowl-eglot--reset-cursor-timer)
+            (should (timerp rustowl-eglot--cursor-timer))
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should-not (gethash fake-server rustowl-eglot--dirty-servers))
+            (should (null rustowl-eglot--overlays))
+            (should (null rustowl-eglot--cursor-timer))
+            (should-not (equal rustowl-eglot--status "error"))
+            (should-not (equal (rustowl-eglot--lighter) " RustOwl[!]"))
+            (should (functionp analyze-cb))
+            (funcall analyze-cb (make-hash-table))
+            (rustowl-eglot--cancel-timer)
+
+            ;; When `rustowl-eglot-analyze-on-save' is nil, recovery is disabled:
+            ;; `"error"' is applied normally and dirty flag stays set.
+            (puthash fake-server t rustowl-eglot--dirty-servers)
+            (let ((rustowl-eglot-analyze-on-save nil))
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+              (funcall cursor-cb
+                       (list :is_analyzed :json-false
+                             :status "error"
+                             :decorations [])))
+            (should (= analyze-calls 1))
+            (should (equal rustowl-eglot--status "error"))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+
+            ;; When server is unsupported for `rustowl/analyze', dirty flag is
+            ;; cleared one-shot and `"error"' is applied cleanly.
+            (setq rustowl-eglot--status nil)
+            (puthash fake-server t rustowl-eglot--unsupported-analyze-servers)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should-not (gethash fake-server rustowl-eglot--dirty-servers))
+            (should (equal rustowl-eglot--status "error"))
+            (remhash fake-server rustowl-eglot--unsupported-analyze-servers)
+
+            ;; Without dirty flag, `"error"' never triggers recovery.
+            (setq rustowl-eglot--status nil)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should (equal rustowl-eglot--status "error")))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-sibling-recovery-and-modified-guard ()
+  "Block recovery while a sibling buffer is modified; recover once all are clean."
+  (let ((rustowl-eglot--dirty-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (server-1 (list 'rustowl-srv-1))
+        (server-2 (list 'rustowl-srv-2))
+        (buf-a (generate-new-buffer " *rustowl-undo-a*"))
+        (buf-b (generate-new-buffer " *rustowl-undo-b*"))
+        (buf-disabled (generate-new-buffer " *rustowl-undo-disabled*"))
+        (buf-other (generate-new-buffer " *rustowl-undo-other*"))
+        (cursor-cb nil)
+        (analyze-calls 0))
+    (unwind-protect
+        (let ((srv-map (list (cons buf-a server-1)
+                             (cons buf-b server-1)
+                             (cons buf-disabled server-1)
+                             (cons buf-other server-2))))
+          (dolist (b (list buf-a buf-b buf-disabled buf-other))
+            (with-current-buffer b
+              (insert "let x = 1;\n")
+              (set-buffer-modified-p nil)
+              (setq buffer-undo-list nil)
+              (goto-char (+ (point-min) 4))))
+          (dolist (b (list buf-a buf-b buf-other))
+            (with-current-buffer b
+              (rustowl-eglot-mode 1)
+              (rustowl-eglot--cancel-timer)))
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () (cdr (assq (current-buffer) srv-map))))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn method _params &rest args)
+                       (pcase method
+                         (:rustowl/cursor
+                          (setq cursor-cb (plist-get args :success-fn)))
+                         (:rustowl/analyze
+                          (cl-incf analyze-calls))))))
+            ;; Edit `buf-a' without undoing or saving: `server-1' is dirty and
+            ;; `buf-a' is modified.
+            (with-current-buffer buf-a
+              (undo-boundary)
+              (save-excursion
+                (goto-char (point-max))
+                (insert " "))
+              (should (buffer-modified-p)))
+            (should (gethash server-1 rustowl-eglot--dirty-servers))
+
+            ;; Clean sibling `buf-b' gets `"error"' while `buf-a' is still
+            ;; modified: must NOT recover, and `server-1' must stay dirty.
+            (with-current-buffer buf-b
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///b.rs")))
+              (funcall cursor-cb
+                       (list :is_analyzed :json-false
+                             :status "error"
+                             :decorations []))
+              (should (= analyze-calls 0))
+              (should (equal rustowl-eglot--status "error"))
+              (should (gethash server-1 rustowl-eglot--dirty-servers)))
+
+            ;; Undo `buf-a' back to saved state.  Modified buffers on another
+            ;; server (`buf-other') or with `rustowl-eglot-mode' disabled
+            ;; (`buf-disabled') must NOT block recovery on `server-1'.
+            (with-current-buffer buf-a
+              (undo-boundary)
+              (undo)
+              (should-not (buffer-modified-p)))
+            (with-current-buffer buf-other
+              (insert " ")
+              (should (buffer-modified-p)))
+            (with-current-buffer buf-disabled
+              (insert " ")
+              (should (buffer-modified-p)))
+
+            ;; Sibling `buf-b' now recovers on `"error"' and clears stale error status.
+            (with-current-buffer buf-b
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 4) :document (:uri "file:///b.rs")))
+              (funcall cursor-cb
+                       (list :is_analyzed :json-false
+                             :status "error"
+                             :decorations []))
+              (should (= analyze-calls 1))
+              (should-not (gethash server-1 rustowl-eglot--dirty-servers))
+              (should (null rustowl-eglot--status)))))
+      (dolist (b (list buf-a buf-b buf-disabled buf-other))
+        (when (buffer-live-p b)
+          (with-current-buffer b (rustowl-eglot-mode -1))
+          (kill-buffer b))))))
+
+(ert-deftest rustowl-eglot-test-no-retry-loop-on-compile-error ()
+  "Genuine compile errors do not loop recovery `rustowl/analyze' requests."
+  (let ((rustowl-eglot--dirty-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-srv))
+        (cursor-cb nil)
+        (analyze-cb nil)
+        (analyze-calls 0))
+    (with-temp-buffer
+      (insert "fn main() { let x: i32 = \"bad\"; }\n")
+      (set-buffer-modified-p nil)
+      (setq buffer-undo-list nil)
+      (goto-char (+ (point-min) 16))
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn method _params &rest args)
+                       (pcase method
+                         (:rustowl/cursor
+                          (setq cursor-cb (plist-get args :success-fn)))
+                         (:rustowl/analyze
+                          (cl-incf analyze-calls)
+                          (setq analyze-cb (plist-get args :success-fn)))))))
+            ;; Case 1: Edit + Save with genuine compile error clears dirty on save,
+            ;; so subsequent `"error"' reply dispatches no extra analyze.
+            (undo-boundary)
+            (save-excursion
+              (goto-char (point-max))
+              (insert " "))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+            (set-buffer-modified-p nil)
+            (rustowl-eglot--after-save)
+            (should (= analyze-calls 1))
+            (should-not (gethash fake-server rustowl-eglot--dirty-servers))
+            (funcall analyze-cb (make-hash-table))
+            (rustowl-eglot--cancel-timer)
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 16) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should (equal rustowl-eglot--status "error"))
+
+            ;; Case 2: Insert + Undo on an already-broken file triggers at most
+            ;; ONE recovery analyze, then settles on `"error"' without looping.
+            (undo-boundary)
+            (save-excursion
+              (goto-char (point-max))
+              (insert " "))
+            (undo-boundary)
+            (undo)
+            (should-not (buffer-modified-p))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+
+            ;; First `"error"' triggers one-shot recovery.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 16) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 2))
+            (should-not (gethash fake-server rustowl-eglot--dirty-servers))
+            (should-not (equal rustowl-eglot--status "error"))
+            (funcall analyze-cb (make-hash-table))
+            (rustowl-eglot--cancel-timer)
+
+            ;; Second and third `"error"' replies after recovery finishes do NOT
+            ;; trigger another analyze.
+            (dotimes (_ 2)
+              (rustowl-eglot--send-cursor
+               '(:position (:line 0 :character 16) :document (:uri "file:///a.rs")))
+              (funcall cursor-cb
+                       (list :is_analyzed :json-false
+                             :status "error"
+                             :decorations []))
+              (should (= analyze-calls 2))
+              (should (equal rustowl-eglot--status "error"))
+              (should (null rustowl-eglot--cursor-timer))))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-recovery-v03-analyze-method-not-found ()
+  "First-time recovery hitting v0.3.x `-32601' caches unsupported and settles cleanly."
+  (let ((rustowl-eglot--dirty-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--progress-tokens
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--pending-analyzes
+         (make-hash-table :test #'eq :weakness 'key))
+        (rustowl-eglot--unsupported-analyze-servers
+         (make-hash-table :test #'eq :weakness 'key))
+        (fake-server (list 'rustowl-v03-srv))
+        (cursor-cb nil)
+        (analyze-err-cb nil)
+        (analyze-calls 0))
+    (with-temp-buffer
+      (insert "let x = 1;\n")
+      (set-buffer-modified-p nil)
+      (setq buffer-undo-list nil)
+      (goto-char (+ (point-min) 4))
+      (rustowl-eglot-mode 1)
+      (rustowl-eglot--cancel-timer)
+      (unwind-protect
+          (cl-letf (((symbol-function 'rustowl-eglot--server)
+                     (lambda () fake-server))
+                    ((symbol-function 'rustowl-eglot--buffer-active-p)
+                     (lambda (b) (eq b (current-buffer))))
+                    ((symbol-function 'rustowl-eglot--active-server-buffer)
+                     (lambda (_srv) (current-buffer)))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_conn method _params &rest args)
+                       (pcase method
+                         (:rustowl/cursor
+                          (setq cursor-cb (plist-get args :success-fn)))
+                         (:rustowl/analyze
+                          (cl-incf analyze-calls)
+                          (setq analyze-err-cb (plist-get args :error-fn)))))))
+            ;; Insert + Undo on an uncached v0.3.x server.
+            (undo-boundary)
+            (save-excursion
+              (goto-char (point-max))
+              (insert " "))
+            (undo-boundary)
+            (undo)
+            (should-not (buffer-modified-p))
+            (should (gethash fake-server rustowl-eglot--dirty-servers))
+
+            ;; First `"error"' dispatches recovery `rustowl/analyze' and avoids
+            ;; flashing `"error"' while in flight.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should-not (gethash fake-server rustowl-eglot--dirty-servers))
+            (should (null rustowl-eglot--status))
+            (should (functionp analyze-err-cb))
+
+            ;; Server replies asynchronously with -32601 MethodNotFound:
+            ;; caches unsupported, clears pending-analyzes, and schedules a
+            ;; follow-up cursor refresh.
+            (funcall analyze-err-cb
+                     '(:code -32601 :message "Method not found"))
+            (should (gethash fake-server rustowl-eglot--unsupported-analyze-servers))
+            (should-not (rustowl-eglot--server-analyze-pending-p fake-server))
+            (should (timerp rustowl-eglot--cursor-timer))
+            (rustowl-eglot--cancel-timer)
+
+            ;; Follow-up cursor `"error"' applies cleanly without looping.
+            (rustowl-eglot--send-cursor
+             '(:position (:line 0 :character 4) :document (:uri "file:///a.rs")))
+            (funcall cursor-cb
+                     (list :is_analyzed :json-false
+                           :status "error"
+                           :decorations []))
+            (should (= analyze-calls 1))
+            (should (equal rustowl-eglot--status "error")))
+        (rustowl-eglot-mode -1)))))
+
+(ert-deftest rustowl-eglot-test-did-change-send-marks-server-dirty ()
+  "Outgoing `textDocument/didChange' re-marks a RustOwl Eglot server dirty."
+  (let* ((rustowl-eglot--dirty-servers
+          (make-hash-table :test #'eq :weakness 'key))
+         (proc-rust (make-pipe-process :name "rustowl-test-rust"
+                                       :buffer nil :noquery t))
+         (proc-other (make-pipe-process :name "rustowl-test-other"
+                                        :buffer nil :noquery t))
+         (srv-rust (make-instance 'eglot-lsp-server
+                                  :name "rust" :process proc-rust))
+         (srv-other (make-instance 'eglot-lsp-server
+                                   :name "other" :process proc-other)))
+    (unwind-protect
+        (with-temp-buffer
+          (insert "let x = 1;\n")
+          (set-buffer-modified-p nil)
+          (rustowl-eglot-mode 1)
+          (rustowl-eglot--cancel-timer)
+          (unwind-protect
+              (cl-letf (((symbol-function 'rustowl-eglot--server)
+                         (lambda () srv-rust))
+                        ((symbol-function 'process-send-string)
+                         (lambda (&rest _)))
+                        ((symbol-function 'jsonrpc--event)
+                         (lambda (&rest _))))
+                ;; Non-didChange messages do NOT mark `srv-rust' dirty.
+                (jsonrpc-connection-send srv-rust :id 1 :result nil)
+                (jsonrpc-connection-send srv-rust :id 2 :method :rustowl/analyze
+                                         :params (make-hash-table))
+                (jsonrpc-notify srv-rust :textDocument/didSave
+                                '(:textDocument (:uri "file:///a.rs")))
+                (should-not (gethash srv-rust rustowl-eglot--dirty-servers))
+
+                ;; `didChange' on an Eglot server with no `rustowl-eglot-mode'
+                ;; buffers does NOT pollute `rustowl-eglot--dirty-servers'.
+                (jsonrpc-notify srv-other :textDocument/didChange
+                                '(:textDocument (:uri "file:///x.py" :version 1)
+                                  :contentChanges []))
+                (should-not (gethash srv-other rustowl-eglot--dirty-servers))
+
+                ;; Keyword `:textDocument/didChange' marks `srv-rust' dirty.
+                (jsonrpc-notify srv-rust :textDocument/didChange
+                                '(:textDocument (:uri "file:///a.rs" :version 1)
+                                  :contentChanges []))
+                (should (gethash srv-rust rustowl-eglot--dirty-servers))
+
+                ;; String `"textDocument/didChange"' also marks `srv-rust' dirty.
+                (remhash srv-rust rustowl-eglot--dirty-servers)
+                (jsonrpc-notify srv-rust "textDocument/didChange"
+                                '(:textDocument (:uri "file:///a.rs" :version 2)
+                                  :contentChanges []))
+                (should (gethash srv-rust rustowl-eglot--dirty-servers)))
+            (rustowl-eglot-mode -1)))
+      (when (process-live-p proc-rust) (delete-process proc-rust))
+      (when (process-live-p proc-other) (delete-process proc-other)))))
 
 (ert-deftest rustowl-eglot-test-eldoc-function ()
   "Verify `rustowl-eglot-eldoc-function' reports overlay hover text at point."
