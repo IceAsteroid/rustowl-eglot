@@ -109,7 +109,7 @@ p2 = pathlib.Path(%S); p2.write_text('#!' + sys.executable + '\\n' + t.MOCK_RUST
       (delete-directory tmpdir t))))
 
 (defconst rustowl-eglot-e2e--async-owl-script
-  "import json, sys, threading, time
+  "import json, sys, threading, time, uuid
 
 def read_msg():
     hdrs = {}
@@ -136,28 +136,85 @@ state = {
     'status': 'finished',
     'analyzed': True,
     'gen': 0,
-    'token': 0,
     'wdp': False,
+    'wdp_created': 0,
+    'srv_req_id': 1,
     'analyzing_queries': 0,
 }
 state_lock = threading.Lock()
+pending_client_replies = {}
 
-def finish_analysis(gen, token, use_wdp):
+def create_wdp_token():
+    token = str(uuid.uuid4())
+    ev = threading.Event()
+    entry = [ev, None]
+    with state_lock:
+        req_id = state['srv_req_id']
+        state['srv_req_id'] += 1
+        pending_client_replies[req_id] = entry
+    send_msg({
+        'jsonrpc': '2.0',
+        'id': req_id,
+        'method': 'window/workDoneProgress/create',
+        'params': {'token': token},
+    })
+    ok = ev.wait(timeout=5.0)
+    with state_lock:
+        pending_client_replies.pop(req_id, None)
+        if ok and entry[1] is not None and 'error' not in entry[1]:
+            state['wdp_created'] += 1
+    return token
+
+def run_analysis(gen, use_wdp):
     # Without `$/progress', sleep longer than `rustowl-eglot--retry-interval'
     # (0.5s) so the real wall-clock post-analyze timer fires while analyzing
     # and exercises the retry loop end-to-end.
-    time.sleep(0.35 if use_wdp else 0.75)
-    with state_lock:
-        if state['gen'] != gen:
-            return
-        state['analyzed'] = True
-        state['status'] = 'finished'
     if use_wdp:
+        token = create_wdp_token()
+        with state_lock:
+            if state['gen'] != gen:
+                return
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': '$/progress',
+            'params': {
+                'token': token,
+                'value': {'kind': 'begin', 'title': 'RustOwl', 'percentage': 0},
+            },
+        })
+        time.sleep(0.15)
+        with state_lock:
+            still_current = state['gen'] == gen
+        if still_current:
+            send_msg({
+                'jsonrpc': '2.0',
+                'method': '$/progress',
+                'params': {
+                    'token': token,
+                    'value': {
+                        'kind': 'report',
+                        'message': 'analyzing demo',
+                        'percentage': 50,
+                    },
+                },
+            })
+        time.sleep(0.20)
+        with state_lock:
+            if state['gen'] == gen:
+                state['analyzed'] = True
+                state['status'] = 'finished'
         send_msg({
             'jsonrpc': '2.0',
             'method': '$/progress',
             'params': {'token': token, 'value': {'kind': 'end'}},
         })
+    else:
+        time.sleep(0.75)
+        with state_lock:
+            if state['gen'] != gen:
+                return
+            state['analyzed'] = True
+            state['status'] = 'finished'
 
 while True:
     msg = read_msg()
@@ -165,6 +222,13 @@ while True:
         break
     method = msg.get('method')
     req_id = msg.get('id')
+    if method is None and req_id is not None:
+        with state_lock:
+            entry = pending_client_replies.get(req_id)
+        if entry is not None:
+            entry[1] = msg
+            entry[0].set()
+        continue
     if method == 'initialize':
         caps = msg.get('params', {}).get('capabilities', {})
         use_wdp = bool(caps.get('window', {}).get('workDoneProgress', False))
@@ -187,23 +251,12 @@ while True:
         with state_lock:
             state['gen'] += 1
             gen = state['gen']
-            token = state['token']
-            state['token'] += 1
             state['status'] = 'analyzing'
             state['analyzed'] = False
             use_wdp = state['wdp']
-        if use_wdp:
-            send_msg({
-                'jsonrpc': '2.0',
-                'method': '$/progress',
-                'params': {
-                    'token': token,
-                    'value': {'kind': 'begin', 'title': 'RustOwl', 'percentage': 0},
-                },
-            })
         send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
         threading.Thread(
-            target=finish_analysis, args=(gen, token, use_wdp), daemon=True
+            target=run_analysis, args=(gen, use_wdp), daemon=True
         ).start()
     elif method == 'rustowl/cursor':
         with state_lock:
@@ -213,6 +266,7 @@ while True:
             if status == 'analyzing':
                 state['analyzing_queries'] += 1
             an_q = state['analyzing_queries']
+            wdp_cnt = state['wdp_created']
         decos = []
         if analyzed:
             decos = [{
@@ -221,7 +275,7 @@ while True:
                     'start': {'line': 0, 'character': 16},
                     'end': {'line': 0, 'character': 17},
                 },
-                'hover_text': f'x lives (gen {gen}, analyzing {an_q})',
+                'hover_text': f'x lives (gen {gen}, analyzing {an_q}, wdp {wdp_cnt})',
                 'overlapped': False,
             }]
         elif status == 'finished':
@@ -238,7 +292,7 @@ while True:
     elif req_id is not None:
         send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'nope'}})
 "
-  "Mock RustOwl server simulating async analysis and optional `$/progress'.")
+  "Mock RustOwl v0.4.0 server simulating async analysis and optional `$/progress'.")
 
 (defun rustowl-eglot-e2e--run-save-refresh-test (report-progress)
   "Run the save-without-cursor-move E2E test with `eglot-report-progress' set to REPORT-PROGRESS."
@@ -344,8 +398,11 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                       (should (eq (overlay-get ov 'face) 'rustowl-eglot-lifetime-face))
                       (should (string-prefix-p "x lives" hover))
                       (if report-progress
-                          (should (string-match-p "analyzing 0" hover))
-                        (should (string-match-p "analyzing [1-9]" hover))))
+                          (progn
+                            (should (string-match-p "analyzing 0" hover))
+                            (should (string-match-p "wdp 1" hover)))
+                        (should (string-match-p "analyzing [1-9]" hover))
+                        (should (string-match-p "wdp 0" hover))))
 
                     (rustowl-eglot-mode -1)))
               (when (buffer-live-p orig-win-buf)
@@ -366,7 +423,7 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
   (rustowl-eglot-e2e--run-save-refresh-test nil))
 
 (defconst rustowl-eglot-e2e--cancel-race-owl-script
-  "import json, sys, threading, time
+  "import json, sys, threading, time, uuid
 
 def read_msg():
     hdrs = {}
@@ -393,12 +450,35 @@ state = {
     'status': 'error',
     'analyzed': False,
     'gen': 0,
-    'next_token': 0,
     'active_tokens': set(),
     'error_cursor_replies': 0,
     'cancel_count': 0,
+    'wdp_created': 0,
+    'srv_req_id': 1,
 }
 state_lock = threading.Lock()
+pending_client_replies = {}
+
+def create_wdp_token():
+    token = str(uuid.uuid4())
+    ev = threading.Event()
+    entry = [ev, None]
+    with state_lock:
+        req_id = state['srv_req_id']
+        state['srv_req_id'] += 1
+        pending_client_replies[req_id] = entry
+    send_msg({
+        'jsonrpc': '2.0',
+        'id': req_id,
+        'method': 'window/workDoneProgress/create',
+        'params': {'token': token},
+    })
+    ok = ev.wait(timeout=5.0)
+    with state_lock:
+        pending_client_replies.pop(req_id, None)
+        if ok and entry[1] is not None and 'error' not in entry[1]:
+            state['wdp_created'] += 1
+    return token
 
 def run_analyze(req_id):
     # Simulate RustOwl v0.4.0's ~100ms startup sleep before spawning analysis.
@@ -406,11 +486,14 @@ def run_analyze(req_id):
     with state_lock:
         state['gen'] += 1
         gen = state['gen']
-        token = f'tok-{state[\"next_token\"]}'
-        state['next_token'] += 1
-        state['active_tokens'].add(token)
         state['status'] = 'analyzing'
         state['analyzed'] = False
+    send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
+    token = create_wdp_token()
+    with state_lock:
+        if state['gen'] != gen:
+            return
+        state['active_tokens'].add(token)
     send_msg({
         'jsonrpc': '2.0',
         'method': '$/progress',
@@ -419,8 +502,23 @@ def run_analyze(req_id):
             'value': {'kind': 'begin', 'title': 'RustOwl', 'percentage': 0},
         },
     })
-    send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
-    time.sleep(0.45)
+    time.sleep(0.20)
+    with state_lock:
+        still_active = token in state['active_tokens']
+    if still_active:
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': '$/progress',
+            'params': {
+                'token': token,
+                'value': {
+                    'kind': 'report',
+                    'message': 'analyzing demo',
+                    'percentage': 50,
+                },
+            },
+        })
+    time.sleep(0.25)
     should_end = False
     with state_lock:
         if token in state['active_tokens']:
@@ -442,6 +540,13 @@ while True:
         break
     method = msg.get('method')
     req_id = msg.get('id')
+    if method is None and req_id is not None:
+        with state_lock:
+            entry = pending_client_replies.get(req_id)
+        if entry is not None:
+            entry[1] = msg
+            entry[0].set()
+        continue
     if method == 'initialize':
         send_msg({
             'jsonrpc': '2.0',
@@ -478,6 +583,7 @@ while True:
                 state['error_cursor_replies'] += 1
             err_cnt = state['error_cursor_replies']
             cancel_cnt = state['cancel_count']
+            wdp_cnt = state['wdp_created']
         decos = []
         if analyzed:
             decos = [{
@@ -486,7 +592,7 @@ while True:
                     'start': {'line': 0, 'character': 16},
                     'end': {'line': 0, 'character': 17},
                 },
-                'hover_text': f'x lives (gen {gen}, errors {err_cnt}, cancels {cancel_cnt})',
+                'hover_text': f'x lives (gen {gen}, errors {err_cnt}, cancels {cancel_cnt}, wdp {wdp_cnt})',
                 'overlapped': False,
             }]
         send_msg({
@@ -501,7 +607,7 @@ while True:
     elif req_id is not None:
         send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'nope'}})
 "
-  "Mock RustOwl server simulating cancellation `$/progress' end during sleep.")
+  "Mock RustOwl v0.4.0 server for cancel-race `$/progress' end during sleep.")
 
 (ert-deftest rustowl-eglot-e2e-cancel-race-and-cross-buffer-status ()
   "Rapid edit+save during analysis avoids `error' status and syncs/clears inactive buffer status."
@@ -609,7 +715,8 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                   (with-current-buffer buf-main
                     (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
                       (should (string-match-p "errors 0" hover))
-                      (should (string-match-p "cancels 1" hover))))
+                      (should (string-match-p "cancels 1" hover))
+                      (should (string-match-p "wdp 2" hover))))
                   ;; Inactive sibling buffer must NOT remain stuck on `analyzing'.
                   (should (null (buffer-local-value 'rustowl-eglot--status buf-lib)))
 
@@ -627,7 +734,7 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
       (delete-directory tmpdir t))))
 
 (defconst rustowl-eglot-e2e--mode-2b-owl-script
-  "import json, sys, threading, time
+  "import json, sys, threading, time, uuid
 
 def read_msg():
     hdrs = {}
@@ -653,26 +760,46 @@ def send_msg(msg):
 state = {
     'status': 'error',
     'analyzed': False,
-    'next_token': 0,
     'active_token': None,
     'pending_cancel': None,
     'analyzing_cursor_queries': 0,
     'error_cursor_queries': 0,
+    'wdp_created': 0,
+    'srv_req_id': 1,
 }
 state_lock = threading.Lock()
+pending_client_replies = {}
+
+def create_wdp_token():
+    token = str(uuid.uuid4())
+    ev = threading.Event()
+    entry = [ev, None]
+    with state_lock:
+        req_id = state['srv_req_id']
+        state['srv_req_id'] += 1
+        pending_client_replies[req_id] = entry
+    send_msg({
+        'jsonrpc': '2.0',
+        'id': req_id,
+        'method': 'window/workDoneProgress/create',
+        'params': {'token': token},
+    })
+    ok = ev.wait(timeout=5.0)
+    with state_lock:
+        pending_client_replies.pop(req_id, None)
+        if ok and entry[1] is not None and 'error' not in entry[1]:
+            state['wdp_created'] += 1
+    return token
 
 def run_analyze(req_id):
     # Reply to `rustowl/analyze' first so client pending-analyze count drops to 0,
-    # then emit the cancelled token's `$/progress' end shortly before the new
-    # token's `$/progress' begin (Mode 2b back-to-back `end' -> `begin').
+    # then emit the cancelled token's `$/progress' end shortly before creating
+    # and starting the new UUID v4 token (Mode 2b back-to-back `end' -> `begin').
     send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {}})
     time.sleep(0.03)
     with state_lock:
         cancel_tok = state['pending_cancel']
         state['pending_cancel'] = None
-        tok = f'tok-{state[\"next_token\"]}'
-        state['next_token'] += 1
-        state['active_token'] = tok
         state['analyzed'] = False
         state['status'] = 'error'
     if cancel_tok is not None:
@@ -681,8 +808,9 @@ def run_analyze(req_id):
             'method': '$/progress',
             'params': {'token': cancel_tok, 'value': {'kind': 'end'}},
         })
-        time.sleep(0.01)
+    tok = create_wdp_token()
     with state_lock:
+        state['active_token'] = tok
         state['status'] = 'analyzing'
     send_msg({
         'jsonrpc': '2.0',
@@ -694,7 +822,23 @@ def run_analyze(req_id):
     })
     # Sleep longer than `(max rustowl-eglot-cursor-timeout rustowl-eglot--retry-interval)'
     # (0.5s) so an uncancelled post-analyze fallback timer would fire mid-analysis.
-    time.sleep(0.65)
+    time.sleep(0.30)
+    with state_lock:
+        still_active = state['active_token'] == tok
+    if still_active:
+        send_msg({
+            'jsonrpc': '2.0',
+            'method': '$/progress',
+            'params': {
+                'token': tok,
+                'value': {
+                    'kind': 'report',
+                    'message': 'analyzing demo',
+                    'percentage': 50,
+                },
+            },
+        })
+    time.sleep(0.35)
     should_end = False
     with state_lock:
         if state['active_token'] == tok:
@@ -715,6 +859,13 @@ while True:
         break
     method = msg.get('method')
     req_id = msg.get('id')
+    if method is None and req_id is not None:
+        with state_lock:
+            entry = pending_client_replies.get(req_id)
+        if entry is not None:
+            entry[1] = msg
+            entry[0].set()
+        continue
     if method == 'initialize':
         send_msg({
             'jsonrpc': '2.0',
@@ -744,6 +895,7 @@ while True:
                 state['error_cursor_queries'] += 1
             an_cnt = state['analyzing_cursor_queries']
             err_cnt = state['error_cursor_queries']
+            wdp_cnt = state['wdp_created']
         decos = []
         if analyzed:
             decos = [{
@@ -752,7 +904,7 @@ while True:
                     'start': {'line': 0, 'character': 16},
                     'end': {'line': 0, 'character': 17},
                 },
-                'hover_text': f'x lives (analyzing {an_cnt}, errors {err_cnt})',
+                'hover_text': f'x lives (analyzing {an_cnt}, errors {err_cnt}, wdp {wdp_cnt})',
                 'overlapped': False,
             }]
         send_msg({
@@ -767,7 +919,7 @@ while True:
     elif req_id is not None:
         send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': 'nope'}})
 "
-  "Mock RustOwl server simulating Mode 2b back-to-back `end' -> `begin'.")
+  "Mock RustOwl v0.4.0 server simulating Mode 2b back-to-back `end' -> `begin'.")
 
 (ert-deftest rustowl-eglot-e2e-mode-2b-end-then-begin-cancels-refresh ()
   "Back-to-back cancellation `$/progress' end -> new `begin' cancels queued refresh."
@@ -858,7 +1010,8 @@ p1 = pathlib.Path(%S); p1.write_text('#!' + sys.executable + '\\n' + t.MOCK_RA_S
                   (with-current-buffer buf
                     (let ((hover (overlay-get (car rustowl-eglot--overlays) 'help-echo)))
                       (should (string-match-p "analyzing 0" hover))
-                      (should (string-match-p "errors 0" hover)))
+                      (should (string-match-p "errors 0" hover))
+                      (should (string-match-p "wdp 2" hover)))
                     (rustowl-eglot-mode -1)))
               (when (buffer-live-p orig-win-buf)
                 (set-window-buffer (selected-window) orig-win-buf))

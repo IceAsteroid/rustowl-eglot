@@ -507,7 +507,32 @@
                          (lambda () (cl-incf cursor-calls))))
                 (rustowl-eglot--cursor-call-in rust-buf))
               (should (= cursor-calls 1))
-              (should (null rustowl-eglot--cursor-timer)))
+              (should (null rustowl-eglot--cursor-timer))
+
+              ;; RustOwl v0.4.0 UUID v4 string tokens with `report' notifications
+              ;; also track cleanly and refresh only on `end'.
+              (let ((uuid-tok "550e8400-e29b-41d4-a716-446655440000"))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "begin" :title "RustOwl" :percentage 0))
+                (should (rustowl-eglot--server-progress-active-p fake-server))
+                (should (equal rustowl-eglot--status "analyzing"))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "report" :message "analyzing demo" :percentage 50))
+                (should (rustowl-eglot--server-progress-active-p fake-server))
+                (should (equal rustowl-eglot--status "analyzing"))
+                (should (null rustowl-eglot--cursor-timer))
+                (eglot-handle-notification
+                 fake-server '$/progress
+                 :token uuid-tok
+                 :value '(:kind "end"))
+                (should-not (rustowl-eglot--server-progress-active-p fake-server))
+                (should (null rustowl-eglot--status))
+                (should (timerp rustowl-eglot--cursor-timer))
+                (rustowl-eglot--cancel-timer)))
           (rustowl-eglot-mode -1))))))
 
 (ert-deftest rustowl-eglot-test-analyzing-retry-fallback ()
